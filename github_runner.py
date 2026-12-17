@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-Optimized Oracle A1 Hunter for GitHub Actions with Telegram Notifications.
-- Uses native OCI Python SDK (fast, resilient, no subprocess).
-- Session-based hunting: retries safely during a session (default 15 minutes, 120s interval).
-- Backs off smoothly on HTTP 429 (TooManyRequests).
-- Sends rich Telegram reports via TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID secrets.
-- Automatically captures public IP upon success and signals GitHub Actions to disable the workflow.
+Oracle A1 Always Free Hunter for GitHub Actions + Interactive Telegram Menu.
+- Stores menu settings (hunting hours, interval, summary alerts) in OCI Object Storage.
+- Syncs Telegram button clicks (/menu, /start, inline buttons) at the start of every run.
+- Outside the chosen hunting window (default 00:00-07:00 VN), exits in seconds without calling OCI Apply.
+- Sends a full victory report + Public IP + SSH command to Telegram when VPS is created, then disables workflow.
 """
 import argparse
 import datetime as dt
@@ -24,7 +23,23 @@ except ImportError:
 
 STACK_ID = "ocid1.ormstack.oc1.ap-singapore-1.amaaaaaagpymwhaatowy44ouukibise6bcbe5zgjtkau2bkxk5olkstupzua"
 REGION = "ap-singapore-1"
+STATE_BUCKET = "vincent-a1-state-" + STACK_ID[-8:]
+SETTINGS_OBJECT = "hunter_settings.json"
 VN_TZ = dt.timezone(dt.timedelta(hours=7))
+
+DEFAULT_SETTINGS = {
+    "window_hours": "0-7",
+    "retry_interval": 120,
+    "notify_summary": False,
+    "last_update_id": 0,
+}
+
+WINDOW_LABELS = {
+    "0-7": "🌙 00:00 – 07:00 sáng (VN)",
+    "22-6": "🌃 22:00 – 06:00 sáng (VN)",
+    "0-24": "🔥 Chạy 24/7",
+    "off": "⏸️ Đang tạm dừng",
+}
 
 
 def now_vn():
@@ -46,33 +61,99 @@ def output_github(key: str, value: str):
             log(f"Không ghi được GITHUB_OUTPUT: {e}")
 
 
-def send_telegram(text: str) -> bool:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+def tg_credentials():
+    return (
+        os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
+        os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
+    )
+
+
+def tg_call(method: str, payload: dict | None = None, timeout: int = 15):
+    token, _ = tg_credentials()
+    if not token:
+        return None
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data else {},
+        method="POST" if data else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def send_telegram(text: str, reply_markup: dict | None = None) -> bool:
+    token, chat_id = tg_credentials()
     if not token or not chat_id:
         log("Chưa cấu hình TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID; bỏ qua gửi Telegram.")
         return False
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            if res.get("ok"):
-                log("Đã gửi thông báo Telegram thành công.")
-                return True
-            log(f"Telegram API trả về lỗi: {res}")
-            return False
+        res = tg_call("sendMessage", payload, timeout=15)
+        if res and res.get("ok"):
+            log("Đã gửi thông báo Telegram thành công.")
+            return True
+        log(f"Telegram API trả về lỗi: {res}")
+        return False
     except Exception as exc:
         log(f"Lỗi gửi Telegram: {exc}")
         return False
+
+
+def build_menu_keyboard(settings: dict) -> dict:
+    win = settings.get("window_hours", "0-7")
+    interval = int(settings.get("retry_interval", 120))
+    summary = bool(settings.get("notify_summary", False))
+
+    def mark(active: bool, label: str) -> str:
+        return f"✅ {label}" if active else label
+
+    return {
+        "inline_keyboard": [
+            [
+                {"text": mark(win == "0-7", "🌙 00h–07h sáng"), "callback_data": "set_window:0-7"},
+                {"text": mark(win == "22-6", "🌃 22h–06h sáng"), "callback_data": "set_window:22-6"},
+            ],
+            [
+                {"text": mark(win == "0-24", "🔥 Chạy 24/7"), "callback_data": "set_window:0-24"},
+                {"text": mark(win == "off", "⏸️ Tạm dừng"), "callback_data": "set_window:off"},
+            ],
+            [
+                {"text": mark(interval == 120, "⚡ Nhịp 2 phút"), "callback_data": "set_interval:120"},
+                {"text": mark(interval == 300, "🐢 Nhịp 5 phút"), "callback_data": "set_interval:300"},
+            ],
+            [
+                {"text": "📊 Trạng thái OCI", "callback_data": "show_status"},
+                {"text": f"🔔 Báo cuối phiên: {'BẬT' if summary else 'TẮT'}", "callback_data": "toggle_summary"},
+            ],
+        ]
+    }
+
+
+def format_menu_text(settings: dict, header: str = "🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (GITHUB ACTIONS)</b>") -> str:
+    win = settings.get("window_hours", "0-7")
+    win_label = WINDOW_LABELS.get(win, f"⏰ {win}h (VN)")
+    interval = int(settings.get("retry_interval", 120))
+    summary = "BẬT" if settings.get("notify_summary", False) else "TẮT"
+    return (
+        f"{header}\n\n"
+        f"• Khung giờ săn: <b>{win_label}</b>\n"
+        f"• Nhịp gửi lệnh: <b>{interval} giây/lần</b> ({interval // 60} phút)\n"
+        f"• Báo tóm tắt cuối phiên: <b>{summary}</b>\n"
+        f"• Cập nhật lúc: {now_vn().strftime('%H:%M %d/%m/%Y')} (GMT+7)\n\n"
+        f"<i>💡 Bấm nút bên dưới để đổi cài đặt — GitHub Actions sẽ tự áp dụng ở lượt kiểm tra tiếp theo (mỗi ~30 phút).</i>"
+    )
 
 
 def get_oci_clients(config_path=None, region=REGION):
@@ -102,11 +183,66 @@ def get_oci_clients(config_path=None, region=REGION):
     compute_client = oci.core.ComputeClient(config)
     network_client = oci.core.VirtualNetworkClient(config)
     identity_client = oci.identity.IdentityClient(config)
-    return config, rm_client, compute_client, network_client, identity_client
+    os_client = oci.object_storage.ObjectStorageClient(config)
+    return config, rm_client, compute_client, network_client, identity_client, os_client
+
+
+class RemoteSettings:
+    """Lưu cấu hình menu Telegram trong bucket Object Storage riêng tư của OCI."""
+
+    def __init__(self, os_client, compartment_id: str, bucket: str = STATE_BUCKET):
+        self.os_client = os_client
+        self.compartment_id = compartment_id
+        self.bucket = bucket
+        self.namespace = os_client.get_namespace().data
+
+    def _ensure_bucket(self):
+        try:
+            self.os_client.get_bucket(self.namespace, self.bucket)
+        except oci.exceptions.ServiceError as exc:
+            if exc.status == 404:
+                self.os_client.create_bucket(
+                    self.namespace,
+                    oci.object_storage.models.CreateBucketDetails(
+                        name=self.bucket,
+                        compartment_id=self.compartment_id,
+                        public_access_type="NoPublicAccess",
+                        storage_tier="Standard",
+                    ),
+                )
+            else:
+                raise
+
+    def load(self) -> dict:
+        data = dict(DEFAULT_SETTINGS)
+        try:
+            obj = self.os_client.get_object(self.namespace, self.bucket, SETTINGS_OBJECT)
+            saved = json.loads(obj.data.content.decode("utf-8"))
+            if isinstance(saved, dict):
+                data.update(saved)
+        except oci.exceptions.ServiceError as exc:
+            if exc.status != 404:
+                log(f"Không đọc được {SETTINGS_OBJECT} ({exc.status}): dùng cấu hình mặc định.")
+        except Exception as exc:
+            log(f"Lỗi đọc cấu hình từ Object Storage: {exc}")
+        return data
+
+    def save(self, data: dict):
+        try:
+            self._ensure_bucket()
+            raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            self.os_client.put_object(
+                self.namespace,
+                self.bucket,
+                SETTINGS_OBJECT,
+                raw,
+                content_type="application/json",
+            )
+        except Exception as exc:
+            log(f"Không lưu được {SETTINGS_OBJECT}: {exc}")
 
 
 def check_existing_a1(config, compute_client):
-    """Kiểm tra xem tài khoản đã có máy A1 nào đang chạy chưa."""
     instances = compute_client.list_instances(compartment_id=config["tenancy"]).data
     return [
         inst for inst in instances
@@ -128,6 +264,121 @@ def get_instance_ips(compute_client, network_client, tenancy_id, instance_id):
     except Exception as ve:
         log(f"Không lấy được IP: {ve}")
     return public_ip, private_ip
+
+
+def sync_telegram_menu(store: RemoteSettings, settings: dict, config, compute_client, rm_client, stack_id: str) -> dict:
+    """Đọc các nút bấm / lệnh người dùng đã gửi trên Telegram và cập nhật cài đặt."""
+    token, owner_chat_id = tg_credentials()
+    if not token or not owner_chat_id:
+        return settings
+
+    offset = int(settings.get("last_update_id", 0)) + 1
+    try:
+        res = tg_call(
+            "getUpdates",
+            {"offset": offset, "timeout": 0, "allowed_updates": ["message", "callback_query"]},
+            timeout=15,
+        )
+    except Exception as exc:
+        log(f"Không đọc được lệnh Telegram: {exc}")
+        return settings
+
+    updates = (res or {}).get("result", [])
+    if not updates:
+        return settings
+
+    changed = False
+    want_menu = False
+    want_status = False
+    change_notes = []
+
+    for upd in updates:
+        uid = upd.get("update_id", 0)
+        if uid >= settings.get("last_update_id", 0):
+            settings["last_update_id"] = uid
+            changed = True
+
+        # 1. Xử lý bấm nút Inline Keyboard
+        if "callback_query" in upd:
+            cb = upd["callback_query"]
+            cid = str(cb.get("message", {}).get("chat", {}).get("id", ""))
+            if cid != owner_chat_id:
+                continue
+            data = cb.get("data", "")
+            try:
+                tg_call("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Đã nhận lệnh!"})
+            except Exception:
+                pass
+
+            if data.startswith("set_window:"):
+                val = data.split(":", 1)[1]
+                if val in WINDOW_LABELS:
+                    settings["window_hours"] = val
+                    change_notes.append(f"Đã đổi khung giờ ➜ <b>{WINDOW_LABELS[val]}</b>")
+                    want_menu = True
+            elif data.startswith("set_interval:"):
+                val = int(data.split(":", 1)[1])
+                if val >= 60:
+                    settings["retry_interval"] = val
+                    change_notes.append(f"Đã đổi nhịp săn ➜ <b>{val} giây/lần</b>")
+                    want_menu = True
+            elif data == "toggle_summary":
+                settings["notify_summary"] = not bool(settings.get("notify_summary", False))
+                state_str = "BẬT" if settings["notify_summary"] else "TẮT"
+                change_notes.append(f"Báo tóm tắt cuối phiên ➜ <b>{state_str}</b>")
+                want_menu = True
+            elif data == "show_status":
+                want_status = True
+
+        # 2. Xử lý lệnh gõ tay (/start, /menu, /status)
+        elif "message" in upd and upd["message"].get("text"):
+            msg = upd["message"]
+            cid = str(msg.get("chat", {}).get("id", ""))
+            if cid != owner_chat_id:
+                continue
+            text = msg["text"].strip().lower()
+            cmd = text.split()[0].split("@")[0]
+            if cmd in ("/start", "/menu", "/help"):
+                want_menu = True
+            elif cmd == "/status":
+                want_status = True
+
+    if changed:
+        store.save(settings)
+
+    if want_status:
+        active = check_existing_a1(config, compute_client)
+        try:
+            jobs = rm_client.list_jobs(compartment_id=config["tenancy"], stack_id=stack_id).data
+            total_applies = sum(1 for j in jobs if j.operation == "APPLY")
+            latest_time = jobs[0].time_created.astimezone(VN_TZ).strftime("%H:%M %d/%m") if jobs else "Chưa có"
+        except Exception:
+            total_applies, latest_time = 0, "-"
+        header = (
+            f"📊 <b>TRẠNG THÁI ORACLE CLOUD</b>\n"
+            f"• Máy A1 đang chạy: <b>{len(active)}</b>\n"
+            f"• Tổng số lần Apply đã thử: <b>{total_applies}</b>\n"
+            f"• Lần thử gần nhất: {latest_time} (VN)"
+        )
+        send_telegram(format_menu_text(settings, header=header), reply_markup=build_menu_keyboard(settings))
+    elif want_menu:
+        header = "✅ <b>ĐÃ CẬP NHẬT CÀI ĐẶT</b>\n" + "\n".join(f"• {n}" for n in change_notes) if change_notes else "🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (GITHUB ACTIONS)</b>"
+        send_telegram(format_menu_text(settings, header=header), reply_markup=build_menu_keyboard(settings))
+
+    return settings
+
+
+def is_within_window(window_hours: str) -> bool:
+    if window_hours == "off":
+        return False
+    if window_hours == "0-24":
+        return True
+    try:
+        start_h, end_h = [int(x) for x in window_hours.split("-", 1)]
+        cur_h = now_vn().hour
+        return (start_h <= cur_h < end_h) if start_h < end_h else (cur_h >= start_h or cur_h < end_h)
+    except ValueError:
+        return True
 
 
 def build_victory_message(inst, public_ip, private_ip, region, total_apply_jobs, session_stats, started_at):
@@ -159,21 +410,43 @@ def build_victory_message(inst, public_ip, private_ip, region, total_apply_jobs,
     )
 
 
-def run_session(stack_id: str, region: str, session_minutes: int, retry_interval: int, notify_summary: bool = False):
+def run_session(stack_id: str, region: str, session_minutes: int, override_interval: int | None, enforce_window: bool):
     started_at = now_vn()
+    config, rm_client, compute_client, network_client, _, os_client = get_oci_clients(region=region)
+    tenancy_id = config["tenancy"]
+
+    # 1. Đọc cài đặt từ Object Storage & đồng bộ nút bấm trên Telegram
+    store = RemoteSettings(os_client, tenancy_id)
+    settings = store.load()
+    settings = sync_telegram_menu(store, settings, config, compute_client, rm_client, stack_id)
+
+    window_hours = settings.get("window_hours", "0-7")
+    retry_interval = override_interval or int(settings.get("retry_interval", 120))
+    notify_summary = bool(settings.get("notify_summary", False))
+
+    # 2. Kiểm tra khung giờ săn (khi chạy tự động)
+    if enforce_window:
+        if window_hours == "off":
+            log("Bot đang ở chế độ TẠM DỪNG (chọn từ menu Telegram). Bỏ qua phiên này.")
+            output_github("terminal", "false")
+            output_github("success", "false")
+            return 0
+        if not is_within_window(window_hours):
+            log(f"Ngoài khung giờ săn ({window_hours}h VN; hiện tại {now_vn().strftime('%H:%M')} GMT+7). Bỏ qua phiên này.")
+            output_github("terminal", "false")
+            output_github("success", "false")
+            return 0
+
     log("=" * 65)
     log("   ORACLE CLOUD A1 ALWAYS FREE HUNTER - GITHUB ACTIONS + TELE")
     log("=" * 65)
     log(f" - Stack ID: {stack_id}")
     log(f" - Region: {region}")
-    log(f" - Thời gian phiên săn: {session_minutes} phút")
-    log(f" - Giãn cách thử lại: {retry_interval} giây/lần")
+    log(f" - Khung giờ cài đặt: {WINDOW_LABELS.get(window_hours, window_hours)}")
+    log(f" - Thời gian phiên săn: {session_minutes} phút | Nhịp: {retry_interval}s/lần")
     log("=" * 65)
 
-    config, rm_client, compute_client, network_client, _ = get_oci_clients(region=region)
-    tenancy_id = config["tenancy"]
-
-    # 1. Kiểm tra xem đã có máy A1 tạo từ trước chưa
+    # 3. Kiểm tra xem đã có máy A1 tạo từ trước chưa
     existing_a1 = check_existing_a1(config, compute_client)
     if existing_a1:
         inst = existing_a1[0]
@@ -201,23 +474,22 @@ def run_session(stack_id: str, region: str, session_minutes: int, retry_interval
             log(f"\n[HẾT GIỜ PHIÊN] Đã chạy xong {session_minutes} phút ({stats['attempts']} lần thử) mà chưa có chỗ.")
             if notify_summary:
                 send_telegram(
-                    f"📊 <b>Kết thúc phiên săn GitHub Actions ({session_minutes} phút)</b>\n"
+                    f"📊 <b>Kết thúc phiên săn ({session_minutes} phút)</b>\n"
                     f"• Vùng: <code>{region}</code>\n"
                     f"• Số lần thử: {stats['attempts']} "
                     f"(Hết chỗ: {stats['capacity']} | 429: {stats['rate_limit']} | Khác: {stats['other']})\n"
-                    f"• Trạng thái: Chưa có máy, sẽ tự chạy tiếp ở lịch sau."
+                    f"• Trạng thái: Chưa có máy, sẽ tự chạy tiếp theo khung giờ {WINDOW_LABELS.get(window_hours, window_hours)}.",
+                    reply_markup=build_menu_keyboard(settings),
                 )
             output_github("terminal", "false")
             output_github("success", "false")
             return 0
 
-        # Kiểm tra nếu đang có job khác chạy dở trên Stack
         try:
             recent_jobs = rm_client.list_jobs(compartment_id=tenancy_id, stack_id=stack_id).data
             active_jobs = [j for j in recent_jobs if j.lifecycle_state in ["ACCEPTED", "IN_PROGRESS"]]
             if active_jobs:
-                running_job = active_jobs[0]
-                log(f"⏳ Có Job {running_job.display_name} đang chạy, đợi 15s...")
+                log(f"⏳ Có Job {active_jobs[0].display_name} đang chạy, đợi 15s...")
                 time.sleep(15)
                 continue
         except Exception as e:
@@ -261,15 +533,13 @@ def run_session(stack_id: str, region: str, session_minutes: int, retry_interval
                         inst = active_a1[0]
                         pub_ip, priv_ip = get_instance_ips(compute_client, network_client, tenancy_id, inst.id)
                         log(f" - Tên máy: {inst.display_name} ({inst.lifecycle_state})")
-                        log(f" - IP Public: {pub_ip}")
-                        log(f" - IP Private: {priv_ip}")
+                        log(f" - IP Public: {pub_ip} | IP Private: {priv_ip}")
                         msg = build_victory_message(inst, pub_ip, priv_ip, region, total_applies, stats, started_at)
                         send_telegram(msg)
                     else:
                         send_telegram(
                             f"🚀 <b>ĐÃ SĂN ĐƯỢC VPS ORACLE ARM A1!</b>\n"
-                            f"Apply Job <code>{job_name}</code> đã SUCCEEDED tại {region}.\n"
-                            f"Hãy mở Oracle Cloud Console để xem IP Public."
+                            f"Apply Job <code>{job_name}</code> đã SUCCEEDED tại {region}."
                         )
 
                     output_github("terminal", "true")
@@ -314,7 +584,6 @@ def run_session(stack_id: str, region: str, session_minutes: int, retry_interval
             stats["other"] += 1
             log(f"Lỗi ngoại lệ: {ex}")
 
-        # Không ngủ quá thời gian còn lại của phiên
         remaining = session_timeout - (time.time() - session_start)
         if remaining <= 15:
             continue
@@ -329,69 +598,54 @@ def run_session(stack_id: str, region: str, session_minutes: int, retry_interval
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Oracle A1 Capacity Hunter (GitHub Actions + Telegram)")
+    parser = argparse.ArgumentParser(description="Oracle A1 Capacity Hunter (GitHub Actions + Telegram Menu)")
     parser.add_argument(
         "mode",
         nargs="?",
         default="tick",
-        choices=["tick", "setup", "status", "test_telegram"],
-        help="Mode: tick (săn), status (kiểm tra), setup (kiểm tra kết nối), test_telegram (gửi tin nhắn thử)",
+        choices=["tick", "send_menu", "test_telegram", "status"],
+        help="Mode: tick (săn), send_menu (gửi bảng điều khiển Telegram), test_telegram, status",
     )
     parser.add_argument("--stack-id", default=STACK_ID, help="Stack OCID")
     parser.add_argument("--region", default=REGION, help="OCI Region")
     parser.add_argument("--session-minutes", type=int, default=15, help="Thời gian mỗi phiên săn (phút)")
-    parser.add_argument("--retry-interval", type=int, default=120, help="Khoảng cách giữa các lần thử (giây)")
-    parser.add_argument("--notify-summary", action="store_true", help="Gửi báo cáo Telegram cuối phiên kể cả khi chưa trúng")
-    parser.add_argument("--window-hours", default="", help="Khung giờ VN (GMT+7) cho phép chạy tự động, VD: 0-7")
-    parser.add_argument("--min-interval-seconds", type=int, default=0, help="Dành cho tương thích cũ")
+    parser.add_argument("--retry-interval", type=int, default=0, help="Ghi đè nhịp săn (0 = dùng cài đặt từ Telegram)")
+    parser.add_argument("--enforce-window", action="store_true", help="Áp dụng khung giờ đã chọn trên Telegram")
 
     args = parser.parse_args()
-
-    if args.mode == "tick" and args.window_hours:
-        try:
-            start_h, end_h = [int(x) for x in args.window_hours.split("-", 1)]
-            cur_h = now_vn().hour
-            in_window = (start_h <= cur_h < end_h) if start_h < end_h else (cur_h >= start_h or cur_h < end_h)
-            if not in_window:
-                log(f"Ngoài khung giờ săn ({args.window_hours}h VN; hiện tại {now_vn().strftime('%H:%M')} GMT+7). Bỏ qua phiên này.")
-                output_github("terminal", "false")
-                output_github("success", "false")
-                return 0
-        except ValueError:
-            log(f"Bỏ qua --window-hours không hợp lệ: {args.window_hours}")
 
     if args.mode == "test_telegram":
         ok = send_telegram(
             f"✅ <b>Kết nối GitHub Actions ➜ Telegram thành công!</b>\n"
             f"• Thời gian: {now_vn().strftime('%H:%M:%S ngày %d/%m/%Y')} (GMT+7)\n"
-            f"• Vùng săn: <code>{args.region}</code>\n"
-            f"• Khi nào săn được VPS ARM (2 OCPU / 12 GB), bot sẽ báo ngay vào đây 🚀"
+            f"• Vùng săn: <code>{args.region}</code>"
         )
         return 0 if ok else 1
 
+    config, rm_client, compute_client, _, identity_client, os_client = get_oci_clients(region=args.region)
+
+    if args.mode == "send_menu":
+        store = RemoteSettings(os_client, config["tenancy"])
+        settings = store.load()
+        store.save(settings)
+        ok = send_telegram(format_menu_text(settings), reply_markup=build_menu_keyboard(settings))
+        return 0 if ok else 1
+
     if args.mode == "status":
-        config, _, compute_client, _, identity_client = get_oci_clients(region=args.region)
         user = identity_client.get_user(config["user"]).data
         log(f"User: {user.name} ({user.lifecycle_state})")
         existing = check_existing_a1(config, compute_client)
         log(f"Số máy A1 đang chạy: {len(existing)}")
-        for i in existing:
-            log(f" - {i.display_name}: {i.lifecycle_state}")
-        return 0
-
-    if args.mode == "setup":
-        config, rm_client, _, _, identity_client = get_oci_clients(region=args.region)
-        user = identity_client.get_user(config["user"]).data
-        stack = rm_client.get_stack(args.stack_id).data
-        log(f"Kết nối thành công! User: {user.name}, Stack: {stack.display_name} ({stack.lifecycle_state})")
+        store = RemoteSettings(os_client, config["tenancy"])
+        log(f"Cài đặt hiện tại: {store.load()}")
         return 0
 
     return run_session(
         stack_id=args.stack_id,
         region=args.region,
         session_minutes=args.session_minutes,
-        retry_interval=args.retry_interval,
-        notify_summary=args.notify_summary,
+        override_interval=args.retry_interval if args.retry_interval > 0 else None,
+        enforce_window=args.enforce_window,
     )
 
 

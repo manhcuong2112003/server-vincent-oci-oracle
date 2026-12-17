@@ -6,25 +6,17 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "tick: săn VPS | test_telegram: thử gửi tin Telegram | status: kiểm tra OCI"
+        description: "tick: săn VPS | send_menu: gửi menu chọn giờ về Tele | test_telegram: test Tele | status: kiểm tra"
         type: choice
-        options: [tick, test_telegram, status]
+        options: [tick, send_menu, test_telegram, status]
         default: tick
       session_minutes:
         description: "Thời gian phiên săn (phút)"
         type: number
         default: 15
-      retry_interval:
-        description: "Khoảng cách giữa các lần thử (giây)"
-        type: number
-        default: 120
-      notify_summary:
-        description: "Gửi tóm tắt Telegram cuối phiên (kể cả khi chưa trúng)"
-        type: boolean
-        default: false
   schedule:
-    # Chỉ chạy khung giờ vàng 00:00 - 07:00 sáng giờ Việt Nam (17:00 - 23:59 UTC)
-    - cron: '0,30 17-23 * * *'
+    # Thức dậy mỗi 30 phút để đọc nút bấm Telegram; chỉ săn khi đúng khung giờ đã chọn trên Tele
+    - cron: '*/30 * * * *'
 
 permissions:
   contents: read
@@ -98,13 +90,11 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MODE: ${{ inputs.mode || 'tick' }}
-          NOTIFY_SUMMARY: ${{ inputs.notify_summary == true && '--notify-summary' || '' }}
-          ENFORCE_WINDOW: ${{ github.event_name != 'workflow_dispatch' && '--window-hours 0-7' || '' }}
+          ENFORCE_WINDOW: ${{ github.event_name != 'workflow_dispatch' && '--enforce-window' || '' }}
         run: |
           python github_runner.py "$MODE" \
             --session-minutes "${{ inputs.session_minutes || 15 }}" \
-            --retry-interval "${{ inputs.retry_interval || 120 }}" \
-            $NOTIFY_SUMMARY $ENFORCE_WINDOW
+            $ENFORCE_WINDOW
 
       - name: Disable workflow on success
         if: always() && steps.hunter.outputs.terminal == 'true' && steps.hunter.outputs.success == 'true'
