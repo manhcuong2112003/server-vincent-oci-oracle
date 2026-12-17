@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Oracle A1 Always Free Hunter for GitHub Actions + Interactive Telegram Menu.
-- Stores menu settings (hunting hours, interval, summary alerts) in OCI Object Storage.
-- Syncs Telegram button clicks (/menu, /start, inline buttons) at the start of every run.
-- Outside the chosen hunting window (default 00:00-07:00 VN), exits in seconds without calling OCI Apply.
+- Stores menu settings (window, retry interval, 429 backoff, summary alerts) in OCI Object Storage.
+- Syncs Telegram button clicks at the start of every GitHub Actions run.
+- Outside the chosen hunting window, exits in seconds without calling OCI Apply.
 - Sends a full victory report + Public IP + SSH command to Telegram when VPS is created, then disables workflow.
 """
 import argparse
@@ -28,18 +28,23 @@ SETTINGS_OBJECT = "hunter_settings.json"
 VN_TZ = dt.timezone(dt.timedelta(hours=7))
 
 DEFAULT_SETTINGS = {
-    "window_hours": "0-7",
-    "retry_interval": 120,
+    "window_hours": "22-6",
+    "retry_interval": 300,
+    "rate_limit_backoff": 300,
     "notify_summary": False,
     "last_update_id": 0,
 }
 
 WINDOW_LABELS = {
-    "0-7": "🌙 00:00 – 07:00 sáng (VN)",
-    "22-6": "🌃 22:00 – 06:00 sáng (VN)",
+    "22-6": "🌃 22:00 – 06:00 (VN)",
+    "6-16": "☀️ 06:00 – 16:00 (VN)",
+    "16-22": "🌆 16:00 – 22:00 (VN)",
     "0-24": "🔥 Chạy 24/7",
     "off": "⏸️ Đang tạm dừng",
 }
+
+VALID_INTERVALS = (120, 300, 600, 1800)
+VALID_BACKOFFS = (180, 300, 600)
 
 
 def now_vn():
@@ -112,8 +117,9 @@ def send_telegram(text: str, reply_markup: dict | None = None) -> bool:
 
 
 def build_menu_keyboard(settings: dict) -> dict:
-    win = settings.get("window_hours", "0-7")
-    interval = int(settings.get("retry_interval", 120))
+    win = settings.get("window_hours", "22-6")
+    interval = int(settings.get("retry_interval", 300))
+    backoff = int(settings.get("rate_limit_backoff", 300))
     summary = bool(settings.get("notify_summary", False))
 
     def mark(active: bool, label: str) -> str:
@@ -122,16 +128,24 @@ def build_menu_keyboard(settings: dict) -> dict:
     return {
         "inline_keyboard": [
             [
-                {"text": mark(win == "0-7", "🌙 00h–07h sáng"), "callback_data": "set_window:0-7"},
-                {"text": mark(win == "22-6", "🌃 22h–06h sáng"), "callback_data": "set_window:22-6"},
+                {"text": mark(win == "22-6", "🌃 22h–6h"), "callback_data": "set_window:22-6"},
+                {"text": mark(win == "6-16", "☀️ 6h–16h"), "callback_data": "set_window:6-16"},
+                {"text": mark(win == "16-22", "🌆 16h–22h"), "callback_data": "set_window:16-22"},
             ],
             [
-                {"text": mark(win == "0-24", "🔥 Chạy 24/7"), "callback_data": "set_window:0-24"},
+                {"text": mark(win == "0-24", "🔥 Chạy 24h"), "callback_data": "set_window:0-24"},
                 {"text": mark(win == "off", "⏸️ Tạm dừng"), "callback_data": "set_window:off"},
             ],
             [
-                {"text": mark(interval == 120, "⚡ Nhịp 2 phút"), "callback_data": "set_interval:120"},
-                {"text": mark(interval == 300, "🐢 Nhịp 5 phút"), "callback_data": "set_interval:300"},
+                {"text": mark(interval == 120, "⚡ 2p"), "callback_data": "set_interval:120"},
+                {"text": mark(interval == 300, "🐢 5p"), "callback_data": "set_interval:300"},
+                {"text": mark(interval == 600, "🕒 10p"), "callback_data": "set_interval:600"},
+                {"text": mark(interval == 1800, "🕧 30p"), "callback_data": "set_interval:1800"},
+            ],
+            [
+                {"text": mark(backoff == 180, "🛡️ 429 nghỉ 3p"), "callback_data": "set_backoff:180"},
+                {"text": mark(backoff == 300, "🛡️ 429 nghỉ 5p"), "callback_data": "set_backoff:300"},
+                {"text": mark(backoff == 600, "🛡️ 429 nghỉ 10p"), "callback_data": "set_backoff:600"},
             ],
             [
                 {"text": "📊 Trạng thái OCI", "callback_data": "show_status"},
@@ -142,17 +156,19 @@ def build_menu_keyboard(settings: dict) -> dict:
 
 
 def format_menu_text(settings: dict, header: str = "🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (GITHUB ACTIONS)</b>") -> str:
-    win = settings.get("window_hours", "0-7")
+    win = settings.get("window_hours", "22-6")
     win_label = WINDOW_LABELS.get(win, f"⏰ {win}h (VN)")
-    interval = int(settings.get("retry_interval", 120))
+    interval = int(settings.get("retry_interval", 300))
+    backoff = int(settings.get("rate_limit_backoff", 300))
     summary = "BẬT" if settings.get("notify_summary", False) else "TẮT"
     return (
         f"{header}\n\n"
         f"• Khung giờ săn: <b>{win_label}</b>\n"
-        f"• Nhịp gửi lệnh: <b>{interval} giây/lần</b> ({interval // 60} phút)\n"
+        f"• Thời gian nghỉ giữa các nhịp: <b>{interval // 60} phút</b> ({interval} giây)\n"
+        f"• Khi Oracle báo 429: <b>nghỉ thêm {backoff // 60} phút</b> ({backoff} giây)\n"
         f"• Báo tóm tắt cuối phiên: <b>{summary}</b>\n"
         f"• Cập nhật lúc: {now_vn().strftime('%H:%M %d/%m/%Y')} (GMT+7)\n\n"
-        f"<i>💡 Bấm nút bên dưới để đổi cài đặt — GitHub Actions sẽ tự áp dụng ở lượt kiểm tra tiếp theo (mỗi ~30 phút).</i>"
+        f"<i>⚠️ Lưu ý: Vì không chạy server trên PC nên khi bạn bấm nút, GitHub Actions sẽ đọc và phản hồi ở lượt thức dậy tiếp theo (~15–30 phút).</i>"
     )
 
 
@@ -225,6 +241,9 @@ class RemoteSettings:
                 log(f"Không đọc được {SETTINGS_OBJECT} ({exc.status}): dùng cấu hình mặc định.")
         except Exception as exc:
             log(f"Lỗi đọc cấu hình từ Object Storage: {exc}")
+        # Chuẩn hóa giá trị cũ nếu cần
+        if data.get("window_hours") not in WINDOW_LABELS:
+            data["window_hours"] = DEFAULT_SETTINGS["window_hours"]
         return data
 
     def save(self, data: dict):
@@ -298,7 +317,6 @@ def sync_telegram_menu(store: RemoteSettings, settings: dict, config, compute_cl
             settings["last_update_id"] = uid
             changed = True
 
-        # 1. Xử lý bấm nút Inline Keyboard
         if "callback_query" in upd:
             cb = upd["callback_query"]
             cid = str(cb.get("message", {}).get("chat", {}).get("id", ""))
@@ -306,7 +324,7 @@ def sync_telegram_menu(store: RemoteSettings, settings: dict, config, compute_cl
                 continue
             data = cb.get("data", "")
             try:
-                tg_call("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Đã nhận lệnh!"})
+                tg_call("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Đã cập nhật!"})
             except Exception:
                 pass
 
@@ -314,30 +332,34 @@ def sync_telegram_menu(store: RemoteSettings, settings: dict, config, compute_cl
                 val = data.split(":", 1)[1]
                 if val in WINDOW_LABELS:
                     settings["window_hours"] = val
-                    change_notes.append(f"Đã đổi khung giờ ➜ <b>{WINDOW_LABELS[val]}</b>")
+                    change_notes.append(f"Khung giờ ➜ <b>{WINDOW_LABELS[val]}</b>")
                     want_menu = True
             elif data.startswith("set_interval:"):
                 val = int(data.split(":", 1)[1])
-                if val >= 60:
+                if val in VALID_INTERVALS:
                     settings["retry_interval"] = val
-                    change_notes.append(f"Đã đổi nhịp săn ➜ <b>{val} giây/lần</b>")
+                    change_notes.append(f"Nghỉ giữa các nhịp ➜ <b>{val // 60} phút</b>")
+                    want_menu = True
+            elif data.startswith("set_backoff:"):
+                val = int(data.split(":", 1)[1])
+                if val in VALID_BACKOFFS:
+                    settings["rate_limit_backoff"] = val
+                    change_notes.append(f"Nghỉ khi bị 429 ➜ <b>{val // 60} phút</b>")
                     want_menu = True
             elif data == "toggle_summary":
                 settings["notify_summary"] = not bool(settings.get("notify_summary", False))
                 state_str = "BẬT" if settings["notify_summary"] else "TẮT"
-                change_notes.append(f"Báo tóm tắt cuối phiên ➜ <b>{state_str}</b>")
+                change_notes.append(f"Báo cuối phiên ➜ <b>{state_str}</b>")
                 want_menu = True
             elif data == "show_status":
                 want_status = True
 
-        # 2. Xử lý lệnh gõ tay (/start, /menu, /status)
         elif "message" in upd and upd["message"].get("text"):
             msg = upd["message"]
             cid = str(msg.get("chat", {}).get("id", ""))
             if cid != owner_chat_id:
                 continue
-            text = msg["text"].strip().lower()
-            cmd = text.split()[0].split("@")[0]
+            cmd = msg["text"].strip().lower().split()[0].split("@")[0]
             if cmd in ("/start", "/menu", "/help"):
                 want_menu = True
             elif cmd == "/status":
@@ -362,7 +384,11 @@ def sync_telegram_menu(store: RemoteSettings, settings: dict, config, compute_cl
         )
         send_telegram(format_menu_text(settings, header=header), reply_markup=build_menu_keyboard(settings))
     elif want_menu:
-        header = "✅ <b>ĐÃ CẬP NHẬT CÀI ĐẶT</b>\n" + "\n".join(f"• {n}" for n in change_notes) if change_notes else "🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (GITHUB ACTIONS)</b>"
+        header = (
+            "✅ <b>ĐÃ CẬP NHẬT CÀI ĐẶT</b>\n" + "\n".join(f"• {n}" for n in change_notes)
+            if change_notes
+            else "🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (GITHUB ACTIONS)</b>"
+        )
         send_telegram(format_menu_text(settings, header=header), reply_markup=build_menu_keyboard(settings))
 
     return settings
@@ -420,8 +446,9 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
     settings = store.load()
     settings = sync_telegram_menu(store, settings, config, compute_client, rm_client, stack_id)
 
-    window_hours = settings.get("window_hours", "0-7")
-    retry_interval = override_interval or int(settings.get("retry_interval", 120))
+    window_hours = settings.get("window_hours", "22-6")
+    retry_interval = override_interval or int(settings.get("retry_interval", 300))
+    rate_limit_backoff = int(settings.get("rate_limit_backoff", 300))
     notify_summary = bool(settings.get("notify_summary", False))
 
     # 2. Kiểm tra khung giờ săn (khi chạy tự động)
@@ -442,8 +469,8 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
     log("=" * 65)
     log(f" - Stack ID: {stack_id}")
     log(f" - Region: {region}")
-    log(f" - Khung giờ cài đặt: {WINDOW_LABELS.get(window_hours, window_hours)}")
-    log(f" - Thời gian phiên săn: {session_minutes} phút | Nhịp: {retry_interval}s/lần")
+    log(f" - Khung giờ: {WINDOW_LABELS.get(window_hours, window_hours)}")
+    log(f" - Phiên tối đa: {session_minutes} phút | Nghỉ giữa nhịp: {retry_interval // 60} phút | 429 nghỉ: {rate_limit_backoff // 60} phút")
     log("=" * 65)
 
     # 3. Kiểm tra xem đã có máy A1 tạo từ trước chưa
@@ -470,20 +497,8 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
 
     while True:
         elapsed = time.time() - session_start
-        if elapsed >= session_timeout:
-            log(f"\n[HẾT GIỜ PHIÊN] Đã chạy xong {session_minutes} phút ({stats['attempts']} lần thử) mà chưa có chỗ.")
-            if notify_summary:
-                send_telegram(
-                    f"📊 <b>Kết thúc phiên săn ({session_minutes} phút)</b>\n"
-                    f"• Vùng: <code>{region}</code>\n"
-                    f"• Số lần thử: {stats['attempts']} "
-                    f"(Hết chỗ: {stats['capacity']} | 429: {stats['rate_limit']} | Khác: {stats['other']})\n"
-                    f"• Trạng thái: Chưa có máy, sẽ tự chạy tiếp theo khung giờ {WINDOW_LABELS.get(window_hours, window_hours)}.",
-                    reply_markup=build_menu_keyboard(settings),
-                )
-            output_github("terminal", "false")
-            output_github("success", "false")
-            return 0
+        if stats["attempts"] > 0 and elapsed >= session_timeout:
+            break
 
         try:
             recent_jobs = rm_client.list_jobs(compartment_id=tenancy_id, stack_id=stack_id).data
@@ -499,6 +514,7 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
         job_name = f"a1-hunt-{now_vn().strftime('%Y%m%d-%H%M%S')}"
         log(f"\n[Lần thử #{stats['attempts']} | Phút {int(elapsed // 60)}/{session_minutes}] Gửi lệnh Apply vào Stack...")
 
+        hit_rate_limit = False
         try:
             create_job_details = oci.resource_manager.models.CreateJobDetails(
                 stack_id=stack_id,
@@ -565,8 +581,8 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
                         log("⏳ Oracle báo: Hết chỗ trống tạm thời (Out of host capacity).")
                     elif is_rate_limited:
                         stats["rate_limit"] += 1
-                        log("⚠️ Oracle cảnh báo tần suất (429). Tự động nghỉ 180s...")
-                        time.sleep(180)
+                        hit_rate_limit = True
+                        log(f"⚠️ Oracle cảnh báo tần suất (429). Nghỉ {rate_limit_backoff}s ({rate_limit_backoff // 60} phút)...")
                     else:
                         stats["other"] += 1
                         log(f"⚠️ Job kết thúc với trạng thái: {state}")
@@ -575,8 +591,8 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
         except oci.exceptions.ServiceError as se:
             if se.status == 429 or "Too many requests" in (se.message or ""):
                 stats["rate_limit"] += 1
-                log("⚠️ Bị Rate Limit (HTTP 429). Tự động nghỉ 180s...")
-                time.sleep(180)
+                hit_rate_limit = True
+                log(f"⚠️ Bị Rate Limit (HTTP 429). Nghỉ {rate_limit_backoff}s ({rate_limit_backoff // 60} phút)...")
             else:
                 stats["other"] += 1
                 log(f"Lỗi OCI Service ({se.status}): {se.message}")
@@ -584,17 +600,35 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
             stats["other"] += 1
             log(f"Lỗi ngoại lệ: {ex}")
 
+        wait_needed = rate_limit_backoff if hit_rate_limit else retry_interval
         remaining = session_timeout - (time.time() - session_start)
-        if remaining <= 15:
-            continue
-        sleep_sec = min(retry_interval, int(remaining))
-        log(f"Chờ {sleep_sec}s trước lượt tiếp theo...")
+
+        # Nếu thời gian nghỉ >= thời gian còn lại của phiên (VD: chọn nhịp 30 phút), kết thúc phiên gọn để tiết kiệm phút GitHub
+        if remaining < wait_needed + 30:
+            log(f"Không đủ thời gian phiên cho lượt tiếp theo (cần nghỉ {wait_needed}s, còn {int(max(0, remaining))}s). Kết thúc phiên gọn.")
+            break
+
+        log(f"Chờ {wait_needed}s ({wait_needed // 60} phút) trước lượt tiếp theo...")
         try:
-            time.sleep(sleep_sec)
+            time.sleep(wait_needed)
         except KeyboardInterrupt:
             log("Người dùng bấm dừng.")
             output_github("terminal", "false")
             return 0
+
+    log(f"\n[KẾT THÚC PHIÊN] Tổng thử: {stats['attempts']} lần (Hết chỗ: {stats['capacity']}, 429: {stats['rate_limit']}, Khác: {stats['other']}).")
+    if notify_summary:
+        send_telegram(
+            f"📊 <b>Kết thúc phiên săn</b>\n"
+            f"• Vùng: <code>{region}</code>\n"
+            f"• Số lần thử: {stats['attempts']} "
+            f"(Hết chỗ: {stats['capacity']} | 429: {stats['rate_limit']} | Khác: {stats['other']})\n"
+            f"• Trạng thái: Chưa có máy, sẽ tiếp tục theo lịch {WINDOW_LABELS.get(window_hours, window_hours)}.",
+            reply_markup=build_menu_keyboard(settings),
+        )
+    output_github("terminal", "false")
+    output_github("success", "false")
+    return 0
 
 
 def main():
@@ -604,7 +638,7 @@ def main():
         nargs="?",
         default="tick",
         choices=["tick", "send_menu", "test_telegram", "status"],
-        help="Mode: tick (săn), send_menu (gửi bảng điều khiển Telegram), test_telegram, status",
+        help="Mode: tick (săn), send_menu (đồng bộ & gửi bảng điều khiển Telegram), test_telegram, status",
     )
     parser.add_argument("--stack-id", default=STACK_ID, help="Stack OCID")
     parser.add_argument("--region", default=REGION, help="OCI Region")
@@ -627,6 +661,7 @@ def main():
     if args.mode == "send_menu":
         store = RemoteSettings(os_client, config["tenancy"])
         settings = store.load()
+        settings = sync_telegram_menu(store, settings, config, compute_client, rm_client, args.stack_id)
         store.save(settings)
         ok = send_telegram(format_menu_text(settings), reply_markup=build_menu_keyboard(settings))
         return 0 if ok else 1
