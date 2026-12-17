@@ -89,6 +89,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WORKER_SETTINGS_URL: ${{ secrets.WORKER_SETTINGS_URL || vars.WORKER_SETTINGS_URL }}
           MODE: ${{ inputs.mode || 'tick' }}
           ENFORCE_WINDOW: ${{ github.event_name != 'workflow_dispatch' && '--enforce-window' || '' }}
         run: |

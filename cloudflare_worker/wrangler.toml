@@ -1,0 +1,8 @@
+name = "oracle-a1-tele-menu"
+main = "worker.js"
+compatibility_date = "2025-11-01"
+
+# Sau khi tạo KV Namespace trên Cloudflare, dán ID vào đây nếu deploy bằng Wrangler CLI:
+# [[kv_namespaces]]
+# binding = "SETTINGS_KV"
+# id = "YOUR_KV_NAMESPACE_ID"

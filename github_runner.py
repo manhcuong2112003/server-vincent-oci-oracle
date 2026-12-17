@@ -436,15 +436,40 @@ def build_victory_message(inst, public_ip, private_ip, region, total_apply_jobs,
     )
 
 
+def load_worker_settings() -> dict | None:
+    """Đọc cài đặt từ Cloudflare Worker nếu WORKER_SETTINGS_URL đã được cấu hình."""
+    worker_url = os.environ.get("WORKER_SETTINGS_URL", "").strip().rstrip("/")
+    token, _ = tg_credentials()
+    if not worker_url or not token:
+        return None
+    endpoint = worker_url if worker_url.endswith("/settings") else f"{worker_url}/settings"
+    req = urllib.request.Request(endpoint, headers={"X-Auth-Token": token}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                merged = dict(DEFAULT_SETTINGS)
+                merged.update(data)
+                log(f"Đã đọc cài đặt từ Cloudflare Worker: window={merged['window_hours']}, interval={merged['retry_interval']}s, backoff429={merged['rate_limit_backoff']}s")
+                return merged
+    except Exception as exc:
+        log(f"Không đọc được cài đặt từ Cloudflare Worker ({exc}); dùng fallback Object Storage.")
+    return None
+
+
 def run_session(stack_id: str, region: str, session_minutes: int, override_interval: int | None, enforce_window: bool):
     started_at = now_vn()
     config, rm_client, compute_client, network_client, _, os_client = get_oci_clients(region=region)
     tenancy_id = config["tenancy"]
 
-    # 1. Đọc cài đặt từ Object Storage & đồng bộ nút bấm trên Telegram
-    store = RemoteSettings(os_client, tenancy_id)
-    settings = store.load()
-    settings = sync_telegram_menu(store, settings, config, compute_client, rm_client, stack_id)
+    # 1. Ưu tiên đọc cài đặt từ Cloudflare Worker (chế độ Webhook tức thì); fallback Object Storage
+    worker_settings = load_worker_settings()
+    if worker_settings is not None:
+        settings = worker_settings
+    else:
+        store = RemoteSettings(os_client, tenancy_id)
+        settings = store.load()
+        settings = sync_telegram_menu(store, settings, config, compute_client, rm_client, stack_id)
 
     window_hours = settings.get("window_hours", "22-6")
     retry_interval = override_interval or int(settings.get("retry_interval", 300))
