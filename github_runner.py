@@ -443,7 +443,11 @@ def load_worker_settings() -> dict | None:
     if not worker_url or not token:
         return None
     endpoint = worker_url if worker_url.endswith("/settings") else f"{worker_url}/settings"
-    req = urllib.request.Request(endpoint, headers={"X-Auth-Token": token}, method="GET")
+    req = urllib.request.Request(
+        endpoint,
+        headers={"X-Auth-Token": token, "User-Agent": "OracleA1Hunter/1.0"},
+        method="GET",
+    )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
