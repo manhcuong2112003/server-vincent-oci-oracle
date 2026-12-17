@@ -23,8 +23,8 @@ on:
         type: boolean
         default: false
   schedule:
-    # Đánh thức mỗi 30 phút để chạy 1 phiên săn 15 phút (nhịp 120s/lần)
-    - cron: '*/30 * * * *'
+    # Chỉ chạy khung giờ vàng 00:00 - 07:00 sáng giờ Việt Nam (17:00 - 23:59 UTC)
+    - cron: '0,30 17-23 * * *'
 
 permissions:
   contents: read
@@ -99,11 +99,12 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MODE: ${{ inputs.mode || 'tick' }}
           NOTIFY_SUMMARY: ${{ inputs.notify_summary == true && '--notify-summary' || '' }}
+          ENFORCE_WINDOW: ${{ github.event_name != 'workflow_dispatch' && '--window-hours 0-7' || '' }}
         run: |
           python github_runner.py "$MODE" \
             --session-minutes "${{ inputs.session_minutes || 15 }}" \
             --retry-interval "${{ inputs.retry_interval || 120 }}" \
-            $NOTIFY_SUMMARY
+            $NOTIFY_SUMMARY $ENFORCE_WINDOW
 
       - name: Disable workflow on success
         if: always() && steps.hunter.outputs.terminal == 'true' && steps.hunter.outputs.success == 'true'

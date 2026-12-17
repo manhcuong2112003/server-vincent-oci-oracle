@@ -342,9 +342,23 @@ def main():
     parser.add_argument("--session-minutes", type=int, default=15, help="Thời gian mỗi phiên săn (phút)")
     parser.add_argument("--retry-interval", type=int, default=120, help="Khoảng cách giữa các lần thử (giây)")
     parser.add_argument("--notify-summary", action="store_true", help="Gửi báo cáo Telegram cuối phiên kể cả khi chưa trúng")
+    parser.add_argument("--window-hours", default="", help="Khung giờ VN (GMT+7) cho phép chạy tự động, VD: 0-7")
     parser.add_argument("--min-interval-seconds", type=int, default=0, help="Dành cho tương thích cũ")
 
     args = parser.parse_args()
+
+    if args.mode == "tick" and args.window_hours:
+        try:
+            start_h, end_h = [int(x) for x in args.window_hours.split("-", 1)]
+            cur_h = now_vn().hour
+            in_window = (start_h <= cur_h < end_h) if start_h < end_h else (cur_h >= start_h or cur_h < end_h)
+            if not in_window:
+                log(f"Ngoài khung giờ săn ({args.window_hours}h VN; hiện tại {now_vn().strftime('%H:%M')} GMT+7). Bỏ qua phiên này.")
+                output_github("terminal", "false")
+                output_github("success", "false")
+                return 0
+        except ValueError:
+            log(f"Bỏ qua --window-hours không hợp lệ: {args.window_hours}")
 
     if args.mode == "test_telegram":
         ok = send_telegram(
