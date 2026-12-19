@@ -671,7 +671,7 @@ def main():
     )
     parser.add_argument("--stack-id", default=STACK_ID, help="Stack OCID")
     parser.add_argument("--region", default=REGION, help="OCI Region")
-    parser.add_argument("--session-minutes", type=int, default=15, help="Thời gian mỗi phiên săn (phút)")
+    parser.add_argument("--session-minutes", type=int, default=45, help="Thời gian mỗi phiên săn (phút)")
     parser.add_argument("--retry-interval", type=int, default=0, help="Ghi đè nhịp săn (0 = dùng cài đặt từ Telegram)")
     parser.add_argument("--enforce-window", action="store_true", help="Áp dụng khung giờ đã chọn trên Telegram")
 
