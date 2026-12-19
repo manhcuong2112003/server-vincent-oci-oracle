@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Oracle A1 Always Free Hunter for GitHub Actions + Cloudflare Worker Telegram Menu.
-- Calls OCI Compute LaunchInstance directly (~1s response, much faster than Resource Manager Terraform).
-- Rotates across Fault Domains with random jitter (e.g., 280-305s for 5-min interval).
-- Injects cloud-init security hardening: SSH key only, no root, UFW (port 22), Fail2ban, unattended-upgrades.
+Oracle Always Free Hunter (ARM 2C/12G & AMD 1C/1G) for GitHub Actions + Cloudflare Worker Telegram Menu.
+- Calls OCI Compute LaunchInstance directly (~1s response).
+- Supports 3 target modes selectable on Telegram:
+    * arm  : VM.Standard.A1.Flex (2 OCPU / 12 GB RAM / 100 GB SSD / Ubuntu 24.04 ARM64)
+    * amd  : VM.Standard.E2.1.Micro (1/8 OCPU / 1 GB RAM / 50 GB SSD / Ubuntu 24.04 x86_64)
+    * both : Hunts both ARM and AMD safely (total 150 GB <= 200 GB Always Free)
+- Rotates across Fault Domains with random jitter.
+- Injects cloud-init security hardening (SSH key only, no root, UFW port 22, Fail2ban, unattended-upgrades).
 - Persists cumulative hunting journey stats in OCI Object Storage.
-- Reads realtime menu settings (window, interval, 429 backoff, summary) from Cloudflare Worker.
 """
 import argparse
 import base64
@@ -31,13 +34,33 @@ SETTINGS_OBJECT = "hunter_settings.json"
 STATS_OBJECT = "hunter_stats.json"
 VN_TZ = dt.timezone(dt.timedelta(hours=7))
 
-# Cấu hình VPS ARM Always Free mục tiêu
-TARGET_SHAPE = "VM.Standard.A1.Flex"
-TARGET_OCPUS = 2.0
-TARGET_RAM_GB = 12.0
-TARGET_BOOT_GB = 100
+TARGETS = {
+    "arm": {
+        "label": "ARM (2 OCPU / 12 GB)",
+        "shape": "VM.Standard.A1.Flex",
+        "shape_desc": "VM.Standard.A1.Flex (ARM Ampere)",
+        "cpu_ram": "CPU: 2 OCPU · RAM: 12 GB",
+        "os_desc": "Ubuntu 24.04 LTS (ARM64)",
+        "ocpus": 2.0,
+        "ram_gb": 12.0,
+        "boot_gb": 100,
+        "name_prefix": "vps-a1-sg",
+        "is_arm": True,
+    },
+    "amd": {
+        "label": "AMD (1 OCPU / 1 GB)",
+        "shape": "VM.Standard.E2.1.Micro",
+        "shape_desc": "VM.Standard.E2.1.Micro (AMD EPYC)",
+        "cpu_ram": "CPU: 1/8 OCPU · RAM: 1 GB",
+        "os_desc": "Ubuntu 24.04 LTS (x86_64)",
+        "ocpus": None,
+        "ram_gb": None,
+        "boot_gb": 50,
+        "name_prefix": "vps-amd-sg",
+        "is_arm": False,
+    },
+}
 
-# SSH Public Key (khóa công khai, an toàn để nạp vào authorized_keys)
 DEFAULT_SSH_PUBLIC_KEY = (
     "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDI8drllLxk4l8sLgQMT7WNfLLDQSztJTWYeIOMGgE3c+nLGcYyvW8GYU4tLPBUJhhdM3F9W4CdVCgCCUlicwoavFgZqHjvGrNcmcpTVTHjxWsTVaMQWywspaHilpHWrc1CMk8y3bnt84upXR5Uw/J7i55RJAWVdg5cAMOkgH3W0GcSRHsil1E6Mciz0Eiiw3KDKVI80Tyux2dMMrW915ITJRaiH3sVkBTxWPReNsbwIhGtdCD0DURrl1OsEMs5p+QS3Mzl3y2LNqF9QIYJax9wI7Foz9EqbOpuI3qTuUpYCsgr7JXJ52EkeK4/2x787xAEkXCU+O7eRF8ZvsJ2qSk/ ssh-key-2026-11-01"
 )
@@ -70,11 +93,17 @@ runcmd:
 """
 
 DEFAULT_SETTINGS = {
+    "target_mode": "both",
     "window_hours": "22-6",
     "retry_interval": 300,
     "rate_limit_backoff": 300,
     "notify_summary": False,
-    "last_update_id": 0,
+}
+
+TARGET_MODE_LABELS = {
+    "arm": "🦾 Chỉ ARM (2 OCPU / 12 GB)",
+    "amd": "⚡ Chỉ AMD (1 OCPU / 1 GB)",
+    "both": "🎯 Cả 2 (ARM 2C/12G + AMD 1C/1G)",
 }
 
 WINDOW_LABELS = {
@@ -84,9 +113,6 @@ WINDOW_LABELS = {
     "0-24": "🔥 Chạy 24/7",
     "off": "⏸️ Đang tạm dừng",
 }
-
-VALID_INTERVALS = (120, 300, 600, 1800)
-VALID_BACKOFFS = (180, 300, 600)
 
 
 def now_vn():
@@ -146,7 +172,7 @@ def tg_call(method: str, payload: dict | None = None, timeout: int = 15):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def send_telegram(text: str, reply_markup: dict | None = None) -> bool:
+def send_telegram(text: str) -> bool:
     token, chat_id = tg_credentials()
     if not token or not chat_id:
         log("Chưa cấu hình TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID; bỏ qua gửi Telegram.")
@@ -158,9 +184,6 @@ def send_telegram(text: str, reply_markup: dict | None = None) -> bool:
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-
     try:
         res = tg_call("sendMessage", payload, timeout=15)
         if res and res.get("ok"):
@@ -260,7 +283,6 @@ class ObjectStore:
 
 
 def load_worker_settings() -> dict | None:
-    """Đọc cài đặt từ Cloudflare Worker nếu WORKER_SETTINGS_URL đã được cấu hình."""
     worker_url = os.environ.get("WORKER_SETTINGS_URL", "").strip().rstrip("/")
     token, _ = tg_credentials()
     if not worker_url or not token:
@@ -278,8 +300,9 @@ def load_worker_settings() -> dict | None:
                 merged = dict(DEFAULT_SETTINGS)
                 merged.update(data)
                 log(
-                    f"Đã đọc cài đặt từ Cloudflare Worker: window={merged['window_hours']}, "
-                    f"interval={merged['retry_interval']}s, backoff429={merged['rate_limit_backoff']}s"
+                    f"Đã đọc cài đặt từ Cloudflare Worker: target={merged['target_mode']}, "
+                    f"window={merged['window_hours']}, interval={merged['retry_interval']}s, "
+                    f"backoff429={merged['rate_limit_backoff']}s"
                 )
                 return merged
     except Exception as exc:
@@ -300,12 +323,13 @@ def is_within_window(window_hours: str) -> bool:
         return True
 
 
-def check_existing_a1(tenancy_id: str, compute_client):
+def list_active_by_shape(tenancy_id: str, compute_client) -> dict:
     instances = compute_client.list_instances(compartment_id=tenancy_id).data
-    return [
-        inst for inst in instances
-        if inst.shape == TARGET_SHAPE and inst.lifecycle_state in ["RUNNING", "PROVISIONING", "STARTING"]
-    ]
+    active = [i for i in instances if i.lifecycle_state in ("RUNNING", "PROVISIONING", "STARTING")]
+    return {
+        "arm": [i for i in active if i.shape == TARGETS["arm"]["shape"]],
+        "amd": [i for i in active if i.shape == TARGETS["amd"]["shape"]],
+    }
 
 
 def get_instance_ips(compute_client, network_client, tenancy_id: str, instance_id: str):
@@ -324,8 +348,8 @@ def get_instance_ips(compute_client, network_client, tenancy_id: str, instance_i
     return public_ip, private_ip
 
 
-def discover_resources(tenancy_id: str, identity_client, compute_client, network_client):
-    """Tự động dò Availability Domain, Fault Domains, Public Subnet và Ubuntu 24.04 ARM64 mới nhất."""
+def discover_resources(tenancy_id: str, identity_client, compute_client, network_client, target_keys: list[str]):
+    """Tự động dò Availability Domain, Fault Domains, Public Subnet và Ubuntu 24.04 cho từng target (arm/amd)."""
     ads = identity_client.list_availability_domains(tenancy_id).data
     ad_fd_pairs = []
     for ad in ads:
@@ -350,37 +374,44 @@ def discover_resources(tenancy_id: str, identity_client, compute_client, network
     if not public_subnet:
         raise RuntimeError("Không tìm thấy Public Subnet trong VCN.")
 
-    images = compute_client.list_images(
-        tenancy_id,
-        operating_system="Canonical Ubuntu",
-        shape=TARGET_SHAPE,
-    ).data
-    chosen_image = None
-    for img in images:
-        if "24.04" in img.display_name and "Minimal" not in img.display_name and "aarch64" in img.display_name:
-            chosen_image = img
-            break
-    if not chosen_image:
-        for img in images:
-            if "Minimal" not in img.display_name:
-                chosen_image = img
-                break
-    if not chosen_image and images:
-        chosen_image = images[0]
-    if not chosen_image:
-        raise RuntimeError("Không tìm thấy image Ubuntu 24.04 ARM64.")
+    images_map = {}
+    for key in target_keys:
+        spec = TARGETS[key]
+        imgs = compute_client.list_images(
+            tenancy_id,
+            operating_system="Canonical Ubuntu",
+            shape=spec["shape"],
+        ).data
+        chosen = None
+        for img in imgs:
+            name = img.display_name
+            if "24.04" in name and "Minimal" not in name:
+                if spec["is_arm"] and "aarch64" in name:
+                    chosen = img
+                    break
+                if not spec["is_arm"] and "aarch64" not in name:
+                    chosen = img
+                    break
+        if not chosen:
+            for img in imgs:
+                if "Minimal" not in img.display_name:
+                    chosen = img
+                    break
+        if not chosen and imgs:
+            chosen = imgs[0]
+        if not chosen:
+            raise RuntimeError(f"Không tìm thấy image Ubuntu 24.04 cho {spec['shape']}.")
+        images_map[key] = {"id": chosen.id, "name": chosen.display_name}
 
     return {
         "ad_fd_pairs": ad_fd_pairs,
         "subnet_id": public_subnet.id,
         "subnet_name": public_subnet.display_name,
-        "image_id": chosen_image.id,
-        "image_name": chosen_image.display_name,
+        "images": images_map,
     }
 
 
 def compute_jitter_wait(base_seconds: int) -> int:
-    """Thêm độ lệch ngẫu nhiên nhẹ (VD: 300s -> 280..305s) giống thao tác tự nhiên."""
     if base_seconds <= 60:
         return base_seconds
     low = max(60, base_seconds - min(20, int(base_seconds * 0.08)))
@@ -388,7 +419,8 @@ def compute_jitter_wait(base_seconds: int) -> int:
     return random.randint(low, high)
 
 
-def build_victory_message(inst, public_ip, private_ip, region, journey: dict, retry_interval: int):
+def build_victory_message(target_key: str, inst, public_ip, private_ip, region, journey: dict, retry_interval: int, still_hunting: list[str]):
+    spec = TARGETS[target_key]
     hit_time = now_vn()
     started_ts = float(journey.get("started_ts") or time.time())
     started_dt = dt.datetime.fromtimestamp(started_ts, VN_TZ)
@@ -407,13 +439,19 @@ def build_victory_message(inst, public_ip, private_ip, region, journey: dict, re
         detail_parts.append(f"{rate_lim} lần bị chặn vì gọi quá nhanh")
     detail_parts.append(f"lần thứ {attempts} trúng 🎯")
 
+    footer = (
+        f"⏳ Bot sẽ tiếp tục săn nốt: <b>{', '.join(TARGETS[k]['label'] for k in still_hunting)}</b>"
+        if still_hunting
+        else "✅ Đã đủ mục tiêu — GitHub Actions tự động tắt workflow!"
+    )
+
     return (
         f"🚀 <b>ĐÃ SĂN ĐƯỢC VPS ORACLE CLOUD MIỄN PHÍ</b>\n\n"
         f"🖥️ <b>CẤU HÌNH</b>\n"
-        f"• Máy: {TARGET_SHAPE} (ARM Ampere)\n"
-        f"• CPU: {int(TARGET_OCPUS)} OCPU · RAM: {int(TARGET_RAM_GB)} GB\n"
-        f"• Ổ cứng: {TARGET_BOOT_GB} GB\n"
-        f"• Hệ điều hành: Ubuntu 24.04 LTS (ARM64)\n"
+        f"• Máy: {spec['shape_desc']}\n"
+        f"• {spec['cpu_ram']}\n"
+        f"• Ổ cứng: {spec['boot_gb']} GB\n"
+        f"• Hệ điều hành: {spec['os_desc']}\n"
         f"• Vùng: Singapore ({region})\n"
         f"• Chi phí: 0 USD/tháng (Always Free)\n"
         f"• IP Public: <code>{public_ip}</code> (<code>ssh ubuntu@{public_ip}</code>)\n"
@@ -431,8 +469,17 @@ def build_victory_message(inst, public_ip, private_ip, region, journey: dict, re
         f"• Tắt đăng nhập mật khẩu, chỉ vào bằng SSH key, cấm root\n"
         f"• Cài tường lửa UFW (chỉ mở cổng SSH 22) và Fail2ban chống dò mật khẩu\n"
         f"• Tự cập nhật bản vá bảo mật mỗi ngày (unattended-upgrades)\n\n"
-        f"🔑 Lệnh SSH:\n<code>ssh -i \"ssh-key-2026-11-01.key\" ubuntu@{public_ip}</code>"
+        f"🔑 Lệnh SSH:\n<code>ssh -i \"ssh-key-2026-11-01.key\" ubuntu@{public_ip}</code>\n\n"
+        f"{footer}"
     )
+
+
+def desired_targets_from_mode(target_mode: str) -> list[str]:
+    if target_mode == "arm":
+        return ["arm"]
+    if target_mode == "amd":
+        return ["amd"]
+    return ["arm", "amd"]
 
 
 def run_session(region: str, session_minutes: int, override_interval: int | None, enforce_window: bool):
@@ -440,17 +487,18 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
     tenancy_id = config["tenancy"]
     store = ObjectStore(os_client, tenancy_id)
 
-    # 1. Đọc cài đặt từ Cloudflare Worker (ưu tiên) hoặc Object Storage
     settings = load_worker_settings()
     if settings is None:
         settings = store.load_json(SETTINGS_OBJECT, DEFAULT_SETTINGS)
 
+    target_mode = settings.get("target_mode", "both")
+    if target_mode not in TARGET_MODE_LABELS:
+        target_mode = "both"
     window_hours = settings.get("window_hours", "22-6")
     retry_interval = override_interval or int(settings.get("retry_interval", 300))
     rate_limit_backoff = int(settings.get("rate_limit_backoff", 300))
     notify_summary = bool(settings.get("notify_summary", False))
 
-    # 2. Kiểm tra khung giờ săn
     if enforce_window:
         if window_hours == "off":
             log("Bot đang ở chế độ TẠM DỪNG (chọn từ menu Telegram). Bỏ qua phiên này.")
@@ -463,30 +511,31 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
             output_github("success", "false")
             return 0
 
-    # 3. Kiểm tra đã có máy A1 chưa
-    existing_a1 = check_existing_a1(tenancy_id, compute_client)
-    if existing_a1:
-        inst = existing_a1[0]
-        pub_ip, priv_ip = get_instance_ips(compute_client, network_client, tenancy_id, inst.id)
-        log(f"🎉 Máy chủ A1 đã tồn tại: {inst.display_name} ({inst.lifecycle_state}) | IP: {pub_ip}")
+    # Kiểm tra các máy đã có theo mục tiêu
+    active_map = list_active_by_shape(tenancy_id, compute_client)
+    desired = desired_targets_from_mode(target_mode)
+    pending_targets = [k for k in desired if not active_map.get(k)]
+
+    if not pending_targets:
+        lines = []
+        for k in desired:
+            inst = active_map[k][0]
+            pub_ip, _ = get_instance_ips(compute_client, network_client, tenancy_id, inst.id)
+            lines.append(f"• {TARGETS[k]['label']}: <code>{inst.display_name}</code> | IP: <code>{pub_ip}</code>")
+        log("🎉 Đã đủ toàn bộ mục tiêu VPS! Tự động tắt workflow.")
         send_telegram(
-            f"🎉 <b>MÁY CHỦ ORACLE ARM ĐÃ TỒN TẠI!</b>\n\n"
-            f"• Tên: <code>{inst.display_name}</code>\n"
-            f"• Trạng thái: <code>{inst.lifecycle_state}</code>\n"
-            f"• IP Public: <code>{pub_ip}</code>\n"
-            f"• IP Private: <code>{priv_ip}</code>\n\n"
-            f"✅ Tự động tắt workflow GitHub Actions."
+            "🎉 <b>ĐÃ CÓ ĐỦ MÁY CHỦ ORACLE ALWAYS FREE!</b>\n\n"
+            + "\n".join(lines)
+            + "\n\n✅ Tự động tắt workflow GitHub Actions."
         )
         output_github("terminal", "true")
         output_github("success", "true")
         return 0
 
-    # 4. Dò AD/FD, Public Subnet và Ubuntu 24.04 ARM64
-    res = discover_resources(tenancy_id, identity_client, compute_client, network_client)
+    res = discover_resources(tenancy_id, identity_client, compute_client, network_client, pending_targets)
     ssh_pub_key = os.environ.get("SSH_PUBLIC_KEY", "").strip() or DEFAULT_SSH_PUBLIC_KEY
     user_data_b64 = base64.b64encode(CLOUD_INIT_YAML.encode("utf-8")).decode("utf-8")
 
-    # Đọc thống kê hành trình tích lũy
     journey = store.load_json(
         STATS_OBJECT,
         {
@@ -499,144 +548,159 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
         },
     )
 
-    log("=" * 68)
-    log("  ORACLE A1 DIRECT LAUNCHINSTANCE HUNTER (1s API + CLOUD-INIT)")
-    log("=" * 68)
+    log("=" * 70)
+    log("  ORACLE ALWAYS FREE LAUNCHINSTANCE HUNTER (ARM 2C/12G & AMD 1C/1G)")
+    log("=" * 70)
     log(f" - Region      : {region} | Subnet: {res['subnet_name']}")
-    log(f" - Image       : {res['image_name']}")
-    log(f" - Target      : {TARGET_SHAPE} ({int(TARGET_OCPUS)} OCPU / {int(TARGET_RAM_GB)} GB RAM / {TARGET_BOOT_GB} GB SSD)")
+    log(f" - Mục tiêu    : {TARGET_MODE_LABELS[target_mode]} (còn cần: {', '.join(pending_targets).upper()})")
+    for k in pending_targets:
+        log(f"   * {k.upper():3s} Image : {res['images'][k]['name']}")
     log(f" - Khung giờ   : {WINDOW_LABELS.get(window_hours, window_hours)}")
     log(f" - Phiên tối đa: {session_minutes}p | Nhịp: ~{retry_interval // 60}p (jitter) | 429 nghỉ: {rate_limit_backoff // 60}p")
     log(f" - Tích lũy    : đã thử {journey['attempts']} lần")
-    log("=" * 68)
+    log("=" * 70)
 
     session_start = time.time()
     session_timeout = session_minutes * 60
     session_stats = {"attempts": 0, "capacity": 0, "timeouts": 0, "rate_limit": 0, "other": 0}
     ad_fd_pairs = res["ad_fd_pairs"]
 
-    while True:
+    while pending_targets:
         elapsed = time.time() - session_start
         if session_stats["attempts"] > 0 and elapsed >= session_timeout:
             break
 
-        journey["attempts"] += 1
-        session_stats["attempts"] += 1
-        ad_name, fd_name = ad_fd_pairs[(journey["attempts"] - 1) % len(ad_fd_pairs)]
-        fd_label = fd_name or "Auto"
-        inst_name = f"vps-a1-sg-{now_vn().strftime('%Y%m%d')}"
-
-        log(
-            f"Lần thử #{journey['attempts']} (phiên #{session_stats['attempts']}) -> "
-            f"AD={ad_name}, FD={fd_label}, Shape={TARGET_SHAPE} ({TARGET_OCPUS} OCPU / {TARGET_RAM_GB} GB)"
-        )
-
-        vnic_details = oci.core.models.CreateVnicDetails(
-            subnet_id=res["subnet_id"],
-            assign_public_ip=True,
-            display_name=f"{inst_name}-vnic",
-        )
-        source_details = oci.core.models.InstanceSourceViaImageDetails(
-            source_type="image",
-            image_id=res["image_id"],
-            boot_volume_size_in_gbs=TARGET_BOOT_GB,
-            boot_volume_vpus_per_gb=10,
-        )
-        launch_kwargs = {
-            "compartment_id": tenancy_id,
-            "availability_domain": ad_name,
-            "display_name": inst_name,
-            "shape": TARGET_SHAPE,
-            "shape_config": oci.core.models.LaunchInstanceShapeConfigDetails(
-                ocpus=TARGET_OCPUS,
-                memory_in_gbs=TARGET_RAM_GB,
-            ),
-            "create_vnic_details": vnic_details,
-            "source_details": source_details,
-            "metadata": {
-                "ssh_authorized_keys": ssh_pub_key,
-                "user_data": user_data_b64,
-            },
-        }
-        if fd_name:
-            launch_kwargs["fault_domain"] = fd_name
-
         hit_rate_limit = False
-        try:
-            resp = compute_client.launch_instance(oci.core.models.LaunchInstanceDetails(**launch_kwargs))
-            instance = resp.data
-            log(f"🎉 OCI chấp nhận LaunchInstance! Instance ID: {instance.id}")
-            store.save_json(STATS_OBJECT, journey)
 
-            # Chờ máy chuyển sang RUNNING để lấy IP Public (tối đa 3 phút)
-            for _ in range(18):
+        for idx, t_key in enumerate(list(pending_targets)):
+            spec = TARGETS[t_key]
+            journey["attempts"] += 1
+            session_stats["attempts"] += 1
+            ad_name, fd_name = ad_fd_pairs[(journey["attempts"] - 1) % len(ad_fd_pairs)]
+            fd_label = fd_name or "Auto"
+            inst_name = f"{spec['name_prefix']}-{now_vn().strftime('%Y%m%d')}"
+
+            log(
+                f"Lần thử #{journey['attempts']} [{t_key.upper()}] -> "
+                f"AD={ad_name}, FD={fd_label}, Shape={spec['shape']}"
+            )
+
+            vnic_details = oci.core.models.CreateVnicDetails(
+                subnet_id=res["subnet_id"],
+                assign_public_ip=True,
+                display_name=f"{inst_name}-vnic",
+            )
+            source_details = oci.core.models.InstanceSourceViaImageDetails(
+                source_type="image",
+                image_id=res["images"][t_key]["id"],
+                boot_volume_size_in_gbs=spec["boot_gb"],
+                boot_volume_vpus_per_gb=10,
+            )
+            launch_kwargs = {
+                "compartment_id": tenancy_id,
+                "availability_domain": ad_name,
+                "display_name": inst_name,
+                "shape": spec["shape"],
+                "create_vnic_details": vnic_details,
+                "source_details": source_details,
+                "metadata": {
+                    "ssh_authorized_keys": ssh_pub_key,
+                    "user_data": user_data_b64,
+                },
+            }
+            if spec["is_arm"]:
+                launch_kwargs["shape_config"] = oci.core.models.LaunchInstanceShapeConfigDetails(
+                    ocpus=spec["ocpus"],
+                    memory_in_gbs=spec["ram_gb"],
+                )
+            if fd_name:
+                launch_kwargs["fault_domain"] = fd_name
+
+            try:
+                resp = compute_client.launch_instance(oci.core.models.LaunchInstanceDetails(**launch_kwargs))
+                instance = resp.data
+                log(f"🎉 OCI chấp nhận LaunchInstance [{t_key.upper()}]! Instance ID: {instance.id}")
+                store.save_json(STATS_OBJECT, journey)
+
+                for _ in range(18):
+                    time.sleep(10)
+                    try:
+                        cur = compute_client.get_instance(instance.id).data
+                        if cur.lifecycle_state == "RUNNING":
+                            instance = cur
+                            break
+                    except Exception:
+                        pass
+
+                pub_ip, priv_ip = get_instance_ips(compute_client, network_client, tenancy_id, instance.id)
+                log(f"[{t_key.upper()}] IP Public: {pub_ip} | IP Private: {priv_ip}")
+                pending_targets.remove(t_key)
+
+                msg = build_victory_message(t_key, instance, pub_ip, priv_ip, region, journey, retry_interval, pending_targets)
+                send_telegram(msg)
+
+                if not pending_targets:
+                    output_github("terminal", "true")
+                    output_github("success", "true")
+                    return 0
+
+            except oci.exceptions.ServiceError as se:
+                msg_lower = (se.message or "").lower()
+                if "out of host capacity" in msg_lower or "out of capacity" in msg_lower:
+                    journey["out_of_capacity"] += 1
+                    session_stats["capacity"] += 1
+                    log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [out_of_capacity] {se.message}")
+                elif se.status == 429 or "too many requests" in msg_lower:
+                    journey["rate_limits"] += 1
+                    session_stats["rate_limit"] += 1
+                    hit_rate_limit = True
+                    log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [rate_limit 429] {se.message}")
+                    break  # Dừng vòng con ngay để nghỉ 429
+                elif se.status in (408, 502, 503, 504):
+                    journey["timeouts"] += 1
+                    session_stats["timeouts"] += 1
+                    log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [timeout HTTP {se.status}] {se.message}")
+                else:
+                    journey["other_errors"] += 1
+                    session_stats["other"] += 1
+                    log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [error {se.status}] {se.code}: {se.message}")
+                    if se.status in (400, 401, 403, 404) and any(
+                        k in msg_lower for k in ("limit", "quota", "notauthorized", "authentication")
+                    ):
+                        store.save_json(STATS_OBJECT, journey)
+                        send_telegram(
+                            f"⚠️ <b>Lỗi cấu hình/hạn mức OCI ({t_key.upper()}):</b>\n"
+                            f"<code>{se.status} - {se.message}</code>"
+                        )
+                        pending_targets.remove(t_key)
+                        if not pending_targets:
+                            output_github("terminal", "false")
+                            output_github("success", "false")
+                            return 2
+
+            except oci.exceptions.RequestException as re_exc:
+                journey["timeouts"] += 1
+                session_stats["timeouts"] += 1
+                log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [timeout] {re_exc}")
+
+            except Exception as exc:
+                err_str = str(exc).lower()
+                if "timed out" in err_str or "timeout" in err_str:
+                    journey["timeouts"] += 1
+                    session_stats["timeouts"] += 1
+                    log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [timeout] {exc}")
+                else:
+                    journey["other_errors"] += 1
+                    session_stats["other"] += 1
+                    log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [exception] {exc}")
+
+            # Nếu săn cả 2 (ARM + AMD), giãn cách nhẹ 10s giữa 2 lệnh trong cùng 1 nhịp để tránh 429
+            if idx < len(pending_targets) - 1 and not hit_rate_limit:
                 time.sleep(10)
-                try:
-                    cur = compute_client.get_instance(instance.id).data
-                    if cur.lifecycle_state == "RUNNING":
-                        instance = cur
-                        break
-                except Exception:
-                    pass
 
-            pub_ip, priv_ip = get_instance_ips(compute_client, network_client, tenancy_id, instance.id)
-            log(f"IP Public: {pub_ip} | IP Private: {priv_ip}")
-            msg = build_victory_message(instance, pub_ip, priv_ip, region, journey, retry_interval)
-            send_telegram(msg)
-
-            output_github("terminal", "true")
-            output_github("success", "true")
-            return 0
-
-        except oci.exceptions.ServiceError as se:
-            msg_lower = (se.message or "").lower()
-            if "out of host capacity" in msg_lower or "out of capacity" in msg_lower:
-                journey["out_of_capacity"] += 1
-                session_stats["capacity"] += 1
-                log(f"Kết quả lần #{journey['attempts']}: [out_of_capacity] {se.code}: {se.message}")
-            elif se.status == 429 or "too many requests" in msg_lower:
-                journey["rate_limits"] += 1
-                session_stats["rate_limit"] += 1
-                hit_rate_limit = True
-                log(f"Kết quả lần #{journey['attempts']}: [rate_limit 429] {se.message}")
-            elif se.status in (408, 502, 503, 504):
-                journey["timeouts"] += 1
-                session_stats["timeouts"] += 1
-                log(f"Kết quả lần #{journey['attempts']}: [timeout HTTP {se.status}] {se.message}")
-            else:
-                journey["other_errors"] += 1
-                session_stats["other"] += 1
-                log(f"Kết quả lần #{journey['attempts']}: [error {se.status}] {se.code}: {se.message}")
-                if se.status in (400, 401, 403, 404) and any(
-                    k in msg_lower for k in ("limit", "quota", "notauthorized", "authentication")
-                ):
-                    store.save_json(STATS_OBJECT, journey)
-                    send_telegram(
-                        f"⚠️ <b>Bot dừng do lỗi cấu hình/hạn mức OCI:</b>\n"
-                        f"<code>{se.status} - {se.message}</code>"
-                    )
-                    output_github("terminal", "false")
-                    output_github("success", "false")
-                    return 2
-
-        except oci.exceptions.RequestException as re_exc:
-            journey["timeouts"] += 1
-            session_stats["timeouts"] += 1
-            log(f"Kết quả lần #{journey['attempts']}: [timeout] {re_exc}")
-
-        except Exception as exc:
-            err_str = str(exc).lower()
-            if "timed out" in err_str or "timeout" in err_str:
-                journey["timeouts"] += 1
-                session_stats["timeouts"] += 1
-                log(f"Kết quả lần #{journey['attempts']}: [timeout] {exc}")
-            else:
-                journey["other_errors"] += 1
-                session_stats["other"] += 1
-                log(f"Kết quả lần #{journey['attempts']}: [exception] {exc}")
-
-        # Lưu tiến độ sau mỗi lần thử
         store.save_json(STATS_OBJECT, journey)
+        if not pending_targets:
+            break
 
         wait_needed = rate_limit_backoff if hit_rate_limit else compute_jitter_wait(retry_interval)
         remaining = session_timeout - (time.time() - session_start)
@@ -660,6 +724,7 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
     if notify_summary:
         send_telegram(
             f"📊 <b>Kết thúc phiên săn ({session_minutes} phút)</b>\n"
+            f"• Mục tiêu: {TARGET_MODE_LABELS[target_mode]}\n"
             f"• Phiên này: <b>{session_stats['attempts']} lần</b> "
             f"(Hết chỗ: {session_stats['capacity']} | Timeout: {session_stats['timeouts']} | 429: {session_stats['rate_limit']})\n"
             f"• Tổng tích lũy: <b>{journey['attempts']} lần</b>\n"
@@ -671,7 +736,7 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Oracle A1 Direct LaunchInstance Hunter (GitHub Actions + Telegram)")
+    parser = argparse.ArgumentParser(description="Oracle Always Free Hunter (ARM 2C/12G & AMD 1C/1G)")
     parser.add_argument(
         "mode",
         nargs="?",
@@ -690,7 +755,7 @@ def main():
         ok = send_telegram(
             f"✅ <b>Kết nối GitHub Actions ➜ Telegram thành công!</b>\n"
             f"• Thời gian: {now_vn().strftime('%H:%M:%S ngày %d/%m/%Y')} (GMT+7)\n"
-            f"• Chế độ: <b>LaunchInstance trực tiếp (1s) + Cloud-init bảo mật</b>\n"
+            f"• Hỗ trợ: <b>ARM (2C/12G) + AMD (1C/1G)</b> + Cloud-init bảo mật\n"
             f"• Vùng săn: <code>{args.region}</code>"
         )
         return 0 if ok else 1
@@ -699,12 +764,11 @@ def main():
         config, compute_client, network_client, identity_client, os_client = get_oci_clients(region=args.region)
         user = identity_client.get_user(config["user"]).data
         log(f"User: {user.name} ({user.lifecycle_state})")
-        existing = check_existing_a1(config["tenancy"], compute_client)
-        log(f"Số máy A1 đang chạy: {len(existing)}")
-        res = discover_resources(config["tenancy"], identity_client, compute_client, network_client)
-        log(f"Auto-discover OK: image={res['image_name']}, subnet={res['subnet_name']}, targets={len(res['ad_fd_pairs'])}")
-        store = ObjectStore(os_client, config["tenancy"])
-        log(f"Journey stats: {store.load_json(STATS_OBJECT, {})}")
+        active = list_active_by_shape(config["tenancy"], compute_client)
+        log(f"Đang chạy: ARM={len(active['arm'])}, AMD={len(active['amd'])}")
+        res = discover_resources(config["tenancy"], identity_client, compute_client, network_client, ["arm", "amd"])
+        for k, v in res["images"].items():
+            log(f"Auto-discover [{k.upper()}]: {v['name']} | Subnet: {res['subnet_name']}")
         return 0
 
     return run_session(

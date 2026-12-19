@@ -1,21 +1,22 @@
 /**
  * Cloudflare Worker: Telegram Webhook tức thì (< 0.5s) cho Bot Săn VPS Oracle Cloud
- * - Không cần máy tính, miễn phí 100% (Cloudflare Free Tier: 100.000 req/ngày).
+ * - Hỗ trợ chọn mục tiêu: ARM (2C/12G), AMD (1C/1G), hoặc Cả 2 (ARM + AMD).
  * - Lưu cài đặt vào Cloudflare KV (binding: SETTINGS_KV).
  * - GitHub Actions đọc cài đặt qua GET /settings (xác thực bằng X-Auth-Token = TELEGRAM_BOT_TOKEN).
- *
- * Biến môi trường cần đặt trên Cloudflare Worker:
- *   - TELEGRAM_BOT_TOKEN (Secret)
- *   - TELEGRAM_CHAT_ID   (Secret / Text, VD: 5374252044)
- * KV Namespace binding:
- *   - SETTINGS_KV
  */
 
 const DEFAULT_SETTINGS = {
+  target_mode: "both",
   window_hours: "22-6",
   retry_interval: 300,
   rate_limit_backoff: 300,
   notify_summary: false,
+};
+
+const TARGET_LABELS = {
+  arm: "🦾 Chỉ ARM (2 OCPU / 12 GB)",
+  amd: "⚡ Chỉ AMD (1 OCPU / 1 GB)",
+  both: "🎯 Cả 2 (ARM 2C/12G + AMD 1C/1G)",
 };
 
 const WINDOW_LABELS = {
@@ -53,6 +54,7 @@ async function saveSettings(env, settings) {
 }
 
 function buildKeyboard(settings) {
+  const target = settings.target_mode || "both";
   const win = settings.window_hours || "22-6";
   const interval = Number(settings.retry_interval || 300);
   const backoff = Number(settings.rate_limit_backoff || 300);
@@ -61,6 +63,11 @@ function buildKeyboard(settings) {
 
   return {
     inline_keyboard: [
+      [
+        { text: mark(target === "arm", "🦾 ARM 2C/12G"), callback_data: "set_target:arm" },
+        { text: mark(target === "amd", "⚡ AMD 1C/1G"), callback_data: "set_target:amd" },
+        { text: mark(target === "both", "🎯 Cả 2"), callback_data: "set_target:both" },
+      ],
       [
         { text: mark(win === "22-6", "🌃 22h–6h"), callback_data: "set_window:22-6" },
         { text: mark(win === "6-16", "☀️ 6h–16h"), callback_data: "set_window:6-16" },
@@ -90,6 +97,7 @@ function buildKeyboard(settings) {
 }
 
 function formatMenuText(settings, note = "") {
+  const targetLabel = TARGET_LABELS[settings.target_mode] || TARGET_LABELS.both;
   const winLabel = WINDOW_LABELS[settings.window_hours] || settings.window_hours;
   const intervalMin = Math.round(Number(settings.retry_interval || 300) / 60);
   const backoffMin = Math.round(Number(settings.rate_limit_backoff || 300) / 60);
@@ -98,7 +106,8 @@ function formatMenuText(settings, note = "") {
   return (
     `🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (REALTIME)</b>\n` +
     (note ? `\n${note}\n` : "") +
-    `\n• Khung giờ săn: <b>${winLabel}</b>\n` +
+    `\n• Mục tiêu săn: <b>${targetLabel}</b>\n` +
+    `• Khung giờ săn: <b>${winLabel}</b>\n` +
     `• Nghỉ giữa các nhịp: <b>${intervalMin} phút</b> (${settings.retry_interval}s)\n` +
     `• Khi Oracle báo 429: <b>nghỉ ${backoffMin} phút</b> (${settings.rate_limit_backoff}s)\n` +
     `• Báo tóm tắt cuối phiên: <b>${summaryStr}</b>\n` +
@@ -120,12 +129,10 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    // 1. Health check
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("Oracle A1 Telegram Controller Worker is running.", { status: 200 });
+      return new Response("Oracle A1/AMD Telegram Controller Worker is running.", { status: 200 });
     }
 
-    // 2. Endpoint để GitHub Actions đọc cài đặt
     if (request.method === "GET" && url.pathname === "/settings") {
       const auth = request.headers.get("X-Auth-Token") || "";
       if (!env.TELEGRAM_BOT_TOKEN || auth !== env.TELEGRAM_BOT_TOKEN) {
@@ -138,11 +145,10 @@ export default {
       });
     }
 
-    // 3. Tự động cài Webhook Telegram + gửi Menu (chạy 1 lần sau khi deploy)
     if (request.method === "GET" && url.pathname === "/setup-webhook") {
       const tokenParam = url.searchParams.get("token") || "";
       if (!env.TELEGRAM_BOT_TOKEN || tokenParam !== env.TELEGRAM_BOT_TOKEN) {
-        return new Response("Unauthorized: truyền ?token=<TELEGRAM_BOT_TOKEN>", { status: 401 });
+        return new Response("Unauthorized", { status: 401 });
       }
       const webhookUrl = `${url.origin}/webhook`;
       const hookRes = await tgCall(env, "setWebhook", {
@@ -153,7 +159,7 @@ export default {
       if (env.TELEGRAM_CHAT_ID) {
         await tgCall(env, "sendMessage", {
           chat_id: env.TELEGRAM_CHAT_ID,
-          text: formatMenuText(settings, "✅ <b>Đã kích hoạt chế độ phản hồi tức thì!</b>"),
+          text: formatMenuText(settings, "🆕 <b>Đã thêm tùy chọn săn AMD 1 CPU / 1 GB RAM!</b>"),
           parse_mode: "HTML",
           reply_markup: buildKeyboard(settings),
         });
@@ -164,14 +170,12 @@ export default {
       });
     }
 
-    // 4. Nhận sự kiện Telegram Webhook tức thì
     if (request.method === "POST" && url.pathname === "/webhook") {
       const update = await request.json().catch(() => null);
       if (!update) return new Response("OK");
 
       const ownerId = String(env.TELEGRAM_CHAT_ID || "").trim();
 
-      // Xử lý bấm nút Inline Keyboard
       if (update.callback_query) {
         const cb = update.callback_query;
         const chatId = String(cb.message?.chat?.id || "");
@@ -182,7 +186,14 @@ export default {
         let toast = "Đã cập nhật!";
         let note = "";
 
-        if (data.startsWith("set_window:")) {
+        if (data.startsWith("set_target:")) {
+          const val = data.split(":")[1];
+          if (TARGET_LABELS[val]) {
+            settings.target_mode = val;
+            toast = `Mục tiêu: ${TARGET_LABELS[val]}`;
+            note = `✅ Đã đổi mục tiêu ➜ <b>${TARGET_LABELS[val]}</b>`;
+          }
+        } else if (data.startsWith("set_window:")) {
           const val = data.split(":")[1];
           if (WINDOW_LABELS[val]) {
             settings.window_hours = val;
@@ -227,7 +238,6 @@ export default {
         return new Response("OK");
       }
 
-      // Xử lý gõ lệnh (/start, /menu)
       if (update.message?.text) {
         const chatId = String(update.message.chat.id);
         if (ownerId && chatId !== ownerId) return new Response("OK");
