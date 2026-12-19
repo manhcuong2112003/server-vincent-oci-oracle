@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Oracle A1 Always Free Hunter for GitHub Actions + Interactive Telegram Menu.
-- Stores menu settings (window, retry interval, 429 backoff, summary alerts) in OCI Object Storage.
-- Syncs Telegram button clicks at the start of every GitHub Actions run.
-- Outside the chosen hunting window, exits in seconds without calling OCI Apply.
-- Sends a full victory report + Public IP + SSH command to Telegram when VPS is created, then disables workflow.
+Oracle A1 Always Free Hunter for GitHub Actions + Cloudflare Worker Telegram Menu.
+- Calls OCI Compute LaunchInstance directly (~1s response, much faster than Resource Manager Terraform).
+- Rotates across Fault Domains with random jitter (e.g., 280-305s for 5-min interval).
+- Injects cloud-init security hardening: SSH key only, no root, UFW (port 22), Fail2ban, unattended-upgrades.
+- Persists cumulative hunting journey stats in OCI Object Storage.
+- Reads realtime menu settings (window, interval, 429 backoff, summary) from Cloudflare Worker.
 """
 import argparse
+import base64
 import datetime as dt
 import json
 import os
 from pathlib import Path
+import random
 import sys
 import time
 import urllib.request
@@ -25,7 +28,46 @@ STACK_ID = "ocid1.ormstack.oc1.ap-singapore-1.amaaaaaagpymwhaatowy44ouukibise6bc
 REGION = "ap-singapore-1"
 STATE_BUCKET = "vincent-a1-state-" + STACK_ID[-8:]
 SETTINGS_OBJECT = "hunter_settings.json"
+STATS_OBJECT = "hunter_stats.json"
 VN_TZ = dt.timezone(dt.timedelta(hours=7))
+
+# Cấu hình VPS ARM Always Free mục tiêu
+TARGET_SHAPE = "VM.Standard.A1.Flex"
+TARGET_OCPUS = 2.0
+TARGET_RAM_GB = 12.0
+TARGET_BOOT_GB = 100
+
+# SSH Public Key (khóa công khai, an toàn để nạp vào authorized_keys)
+DEFAULT_SSH_PUBLIC_KEY = (
+    "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDI8drllLxk4l8sLgQMT7WNfLLDQSztJTWYeIOMGgE3c+nLGcYyvW8GYU4tLPBUJhhdM3F9W4CdVCgCCUlicwoavFgZqHjvGrNcmcpTVTHjxWsTVaMQWywspaHilpHWrc1CMk8y3bnt84upXR5Uw/J7i55RJAWVdg5cAMOkgH3W0GcSRHsil1E6Mciz0Eiiw3KDKVI80Tyux2dMMrW915ITJRaiH3sVkBTxWPReNsbwIhGtdCD0DURrl1OsEMs5p+QS3Mzl3y2LNqF9QIYJax9wI7Foz9EqbOpuI3qTuUpYCsgr7JXJ52EkeK4/2x787xAEkXCU+O7eRF8ZvsJ2qSk/ ssh-key-2026-11-01"
+)
+
+CLOUD_INIT_YAML = """#cloud-config
+package_update: true
+packages:
+  - ufw
+  - fail2ban
+  - unattended-upgrades
+write_files:
+  - path: /etc/ssh/sshd_config.d/99-hardening.conf
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      PubkeyAuthentication yes
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+runcmd:
+  - systemctl reload ssh || systemctl reload sshd || true
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw --force enable
+  - systemctl enable --now fail2ban || true
+  - systemctl enable --now unattended-upgrades || true
+"""
 
 DEFAULT_SETTINGS = {
     "window_hours": "22-6",
@@ -54,6 +96,21 @@ def now_vn():
 def log(msg: str):
     timestamp = now_vn().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{timestamp}] {msg}", flush=True)
+
+
+def fmt_duration(seconds: float) -> str:
+    total = max(60, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    parts = []
+    if days:
+        parts.append(f"{days} ngày")
+    if hours:
+        parts.append(f"{hours} tiếng")
+    if mins:
+        parts.append(f"{mins} phút")
+    return " ".join(parts) or "1 phút"
 
 
 def output_github(key: str, value: str):
@@ -116,62 +173,6 @@ def send_telegram(text: str, reply_markup: dict | None = None) -> bool:
         return False
 
 
-def build_menu_keyboard(settings: dict) -> dict:
-    win = settings.get("window_hours", "22-6")
-    interval = int(settings.get("retry_interval", 300))
-    backoff = int(settings.get("rate_limit_backoff", 300))
-    summary = bool(settings.get("notify_summary", False))
-
-    def mark(active: bool, label: str) -> str:
-        return f"✅ {label}" if active else label
-
-    return {
-        "inline_keyboard": [
-            [
-                {"text": mark(win == "22-6", "🌃 22h–6h"), "callback_data": "set_window:22-6"},
-                {"text": mark(win == "6-16", "☀️ 6h–16h"), "callback_data": "set_window:6-16"},
-                {"text": mark(win == "16-22", "🌆 16h–22h"), "callback_data": "set_window:16-22"},
-            ],
-            [
-                {"text": mark(win == "0-24", "🔥 Chạy 24h"), "callback_data": "set_window:0-24"},
-                {"text": mark(win == "off", "⏸️ Tạm dừng"), "callback_data": "set_window:off"},
-            ],
-            [
-                {"text": mark(interval == 120, "⚡ 2p"), "callback_data": "set_interval:120"},
-                {"text": mark(interval == 300, "🐢 5p"), "callback_data": "set_interval:300"},
-                {"text": mark(interval == 600, "🕒 10p"), "callback_data": "set_interval:600"},
-                {"text": mark(interval == 1800, "🕧 30p"), "callback_data": "set_interval:1800"},
-            ],
-            [
-                {"text": mark(backoff == 180, "🛡️ 429 nghỉ 3p"), "callback_data": "set_backoff:180"},
-                {"text": mark(backoff == 300, "🛡️ 429 nghỉ 5p"), "callback_data": "set_backoff:300"},
-                {"text": mark(backoff == 600, "🛡️ 429 nghỉ 10p"), "callback_data": "set_backoff:600"},
-            ],
-            [
-                {"text": "📊 Trạng thái OCI", "callback_data": "show_status"},
-                {"text": f"🔔 Báo cuối phiên: {'BẬT' if summary else 'TẮT'}", "callback_data": "toggle_summary"},
-            ],
-        ]
-    }
-
-
-def format_menu_text(settings: dict, header: str = "🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (GITHUB ACTIONS)</b>") -> str:
-    win = settings.get("window_hours", "22-6")
-    win_label = WINDOW_LABELS.get(win, f"⏰ {win}h (VN)")
-    interval = int(settings.get("retry_interval", 300))
-    backoff = int(settings.get("rate_limit_backoff", 300))
-    summary = "BẬT" if settings.get("notify_summary", False) else "TẮT"
-    return (
-        f"{header}\n\n"
-        f"• Khung giờ săn: <b>{win_label}</b>\n"
-        f"• Thời gian nghỉ giữa các nhịp: <b>{interval // 60} phút</b> ({interval} giây)\n"
-        f"• Khi Oracle báo 429: <b>nghỉ thêm {backoff // 60} phút</b> ({backoff} giây)\n"
-        f"• Báo tóm tắt cuối phiên: <b>{summary}</b>\n"
-        f"• Cập nhật lúc: {now_vn().strftime('%H:%M %d/%m/%Y')} (GMT+7)\n\n"
-        f"<i>⚠️ Lưu ý: Vì không chạy server trên PC nên khi bạn bấm nút, GitHub Actions sẽ đọc và phản hồi ở lượt thức dậy tiếp theo (~15–30 phút).</i>"
-    )
-
-
 def get_oci_clients(config_path=None, region=REGION):
     try:
         if config_path and Path(config_path).exists():
@@ -195,16 +196,16 @@ def get_oci_clients(config_path=None, region=REGION):
             raise RuntimeError("Không tìm thấy cấu hình OCI (~/.oci/config hoặc OCI_* env vars).")
 
     config["region"] = region
-    rm_client = oci.resource_manager.ResourceManagerClient(config)
-    compute_client = oci.core.ComputeClient(config)
-    network_client = oci.core.VirtualNetworkClient(config)
-    identity_client = oci.identity.IdentityClient(config)
-    os_client = oci.object_storage.ObjectStorageClient(config)
-    return config, rm_client, compute_client, network_client, identity_client, os_client
+    no_retry = oci.retry.NoneRetryStrategy()
+    compute_client = oci.core.ComputeClient(config, retry_strategy=no_retry, timeout=(10, 45))
+    network_client = oci.core.VirtualNetworkClient(config, timeout=(10, 30))
+    identity_client = oci.identity.IdentityClient(config, timeout=(10, 30))
+    os_client = oci.object_storage.ObjectStorageClient(config, timeout=(10, 30))
+    return config, compute_client, network_client, identity_client, os_client
 
 
-class RemoteSettings:
-    """Lưu cấu hình menu Telegram trong bucket Object Storage riêng tư của OCI."""
+class ObjectStore:
+    """Đọc/ghi file JSON nhỏ trong bucket riêng tư của OCI Object Storage."""
 
     def __init__(self, os_client, compartment_id: str, bucket: str = STATE_BUCKET):
         self.os_client = os_client
@@ -229,211 +230,33 @@ class RemoteSettings:
             else:
                 raise
 
-    def load(self) -> dict:
-        data = dict(DEFAULT_SETTINGS)
+    def load_json(self, name: str, defaults: dict) -> dict:
+        data = dict(defaults)
         try:
-            obj = self.os_client.get_object(self.namespace, self.bucket, SETTINGS_OBJECT)
+            obj = self.os_client.get_object(self.namespace, self.bucket, name)
             saved = json.loads(obj.data.content.decode("utf-8"))
             if isinstance(saved, dict):
                 data.update(saved)
         except oci.exceptions.ServiceError as exc:
             if exc.status != 404:
-                log(f"Không đọc được {SETTINGS_OBJECT} ({exc.status}): dùng cấu hình mặc định.")
+                log(f"Không đọc được {name} ({exc.status}); dùng mặc định.")
         except Exception as exc:
-            log(f"Lỗi đọc cấu hình từ Object Storage: {exc}")
-        # Chuẩn hóa giá trị cũ nếu cần
-        if data.get("window_hours") not in WINDOW_LABELS:
-            data["window_hours"] = DEFAULT_SETTINGS["window_hours"]
+            log(f"Lỗi đọc {name}: {exc}")
         return data
 
-    def save(self, data: dict):
+    def save_json(self, name: str, data: dict):
         try:
             self._ensure_bucket()
             raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             self.os_client.put_object(
                 self.namespace,
                 self.bucket,
-                SETTINGS_OBJECT,
+                name,
                 raw,
                 content_type="application/json",
             )
         except Exception as exc:
-            log(f"Không lưu được {SETTINGS_OBJECT}: {exc}")
-
-
-def check_existing_a1(config, compute_client):
-    instances = compute_client.list_instances(compartment_id=config["tenancy"]).data
-    return [
-        inst for inst in instances
-        if inst.shape == "VM.Standard.A1.Flex" and inst.lifecycle_state in ["RUNNING", "PROVISIONING", "STARTING"]
-    ]
-
-
-def get_instance_ips(compute_client, network_client, tenancy_id, instance_id):
-    public_ip, private_ip = "Đang cấp phát", "-"
-    try:
-        vnics = compute_client.list_vnic_attachments(compartment_id=tenancy_id, instance_id=instance_id).data
-        for vnic in vnics:
-            v = network_client.get_vnic(vnic.vnic_id).data
-            if v.public_ip:
-                public_ip = v.public_ip
-            if v.private_ip:
-                private_ip = v.private_ip
-            break
-    except Exception as ve:
-        log(f"Không lấy được IP: {ve}")
-    return public_ip, private_ip
-
-
-def sync_telegram_menu(store: RemoteSettings, settings: dict, config, compute_client, rm_client, stack_id: str) -> dict:
-    """Đọc các nút bấm / lệnh người dùng đã gửi trên Telegram và cập nhật cài đặt."""
-    token, owner_chat_id = tg_credentials()
-    if not token or not owner_chat_id:
-        return settings
-
-    offset = int(settings.get("last_update_id", 0)) + 1
-    try:
-        res = tg_call(
-            "getUpdates",
-            {"offset": offset, "timeout": 0, "allowed_updates": ["message", "callback_query"]},
-            timeout=15,
-        )
-    except Exception as exc:
-        log(f"Không đọc được lệnh Telegram: {exc}")
-        return settings
-
-    updates = (res or {}).get("result", [])
-    if not updates:
-        return settings
-
-    changed = False
-    want_menu = False
-    want_status = False
-    change_notes = []
-
-    for upd in updates:
-        uid = upd.get("update_id", 0)
-        if uid >= settings.get("last_update_id", 0):
-            settings["last_update_id"] = uid
-            changed = True
-
-        if "callback_query" in upd:
-            cb = upd["callback_query"]
-            cid = str(cb.get("message", {}).get("chat", {}).get("id", ""))
-            if cid != owner_chat_id:
-                continue
-            data = cb.get("data", "")
-            try:
-                tg_call("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Đã cập nhật!"})
-            except Exception:
-                pass
-
-            if data.startswith("set_window:"):
-                val = data.split(":", 1)[1]
-                if val in WINDOW_LABELS:
-                    settings["window_hours"] = val
-                    change_notes.append(f"Khung giờ ➜ <b>{WINDOW_LABELS[val]}</b>")
-                    want_menu = True
-            elif data.startswith("set_interval:"):
-                val = int(data.split(":", 1)[1])
-                if val in VALID_INTERVALS:
-                    settings["retry_interval"] = val
-                    change_notes.append(f"Nghỉ giữa các nhịp ➜ <b>{val // 60} phút</b>")
-                    want_menu = True
-            elif data.startswith("set_backoff:"):
-                val = int(data.split(":", 1)[1])
-                if val in VALID_BACKOFFS:
-                    settings["rate_limit_backoff"] = val
-                    change_notes.append(f"Nghỉ khi bị 429 ➜ <b>{val // 60} phút</b>")
-                    want_menu = True
-            elif data == "toggle_summary":
-                settings["notify_summary"] = not bool(settings.get("notify_summary", False))
-                state_str = "BẬT" if settings["notify_summary"] else "TẮT"
-                change_notes.append(f"Báo cuối phiên ➜ <b>{state_str}</b>")
-                want_menu = True
-            elif data == "show_status":
-                want_status = True
-
-        elif "message" in upd and upd["message"].get("text"):
-            msg = upd["message"]
-            cid = str(msg.get("chat", {}).get("id", ""))
-            if cid != owner_chat_id:
-                continue
-            cmd = msg["text"].strip().lower().split()[0].split("@")[0]
-            if cmd in ("/start", "/menu", "/help"):
-                want_menu = True
-            elif cmd == "/status":
-                want_status = True
-
-    if changed:
-        store.save(settings)
-
-    if want_status:
-        active = check_existing_a1(config, compute_client)
-        try:
-            jobs = rm_client.list_jobs(compartment_id=config["tenancy"], stack_id=stack_id).data
-            total_applies = sum(1 for j in jobs if j.operation == "APPLY")
-            latest_time = jobs[0].time_created.astimezone(VN_TZ).strftime("%H:%M %d/%m") if jobs else "Chưa có"
-        except Exception:
-            total_applies, latest_time = 0, "-"
-        header = (
-            f"📊 <b>TRẠNG THÁI ORACLE CLOUD</b>\n"
-            f"• Máy A1 đang chạy: <b>{len(active)}</b>\n"
-            f"• Tổng số lần Apply đã thử: <b>{total_applies}</b>\n"
-            f"• Lần thử gần nhất: {latest_time} (VN)"
-        )
-        send_telegram(format_menu_text(settings, header=header), reply_markup=build_menu_keyboard(settings))
-    elif want_menu:
-        header = (
-            "✅ <b>ĐÃ CẬP NHẬT CÀI ĐẶT</b>\n" + "\n".join(f"• {n}" for n in change_notes)
-            if change_notes
-            else "🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (GITHUB ACTIONS)</b>"
-        )
-        send_telegram(format_menu_text(settings, header=header), reply_markup=build_menu_keyboard(settings))
-
-    return settings
-
-
-def is_within_window(window_hours: str) -> bool:
-    if window_hours == "off":
-        return False
-    if window_hours == "0-24":
-        return True
-    try:
-        start_h, end_h = [int(x) for x in window_hours.split("-", 1)]
-        cur_h = now_vn().hour
-        return (start_h <= cur_h < end_h) if start_h < end_h else (cur_h >= start_h or cur_h < end_h)
-    except ValueError:
-        return True
-
-
-def build_victory_message(inst, public_ip, private_ip, region, total_apply_jobs, session_stats, started_at):
-    hit_time = now_vn()
-    ocpus = int(getattr(inst.shape_config, "ocpus", 2) or 2) if getattr(inst, "shape_config", None) else 2
-    ram_gb = int(getattr(inst.shape_config, "memory_in_gbs", 12) or 12) if getattr(inst, "shape_config", None) else 12
-    elapsed_min = max(1, int((time.time() - session_stats["start_ts"]) // 60))
-
-    return (
-        f"🚀 <b>ĐÃ SĂN ĐƯỢC VPS ORACLE CLOUD MIỄN PHÍ</b>\n\n"
-        f"🖥️ <b>CẤU HÌNH</b>\n"
-        f"• Máy: {inst.shape} (ARM Ampere)\n"
-        f"• Tên: <code>{inst.display_name}</code>\n"
-        f"• CPU: {ocpus} OCPU · RAM: {ram_gb} GB\n"
-        f"• Vùng: Singapore ({region})\n"
-        f"• Chi phí: 0 USD/tháng (Always Free)\n\n"
-        f"⏱️ <b>HÀNH TRÌNH SĂN MÁY (GitHub Actions)</b>\n"
-        f"• Phiên bắt đầu: {started_at.strftime('%H:%M ngày %d/%m/%Y')}\n"
-        f"• Có máy lúc: {hit_time.strftime('%H:%M ngày %d/%m/%Y')} (~{elapsed_min} phút trong phiên)\n"
-        f"• Tổng số lần Apply tích lũy: <b>{total_apply_jobs} lần</b>\n"
-        f"• Trong phiên này: {session_stats['attempts']} lần thử "
-        f"({session_stats['capacity']} hết chỗ, {session_stats['rate_limit']} bị 429, "
-        f"{session_stats['other']} lỗi khác) 🎯\n\n"
-        f"🌐 <b>THÔNG TIN KẾT NỐI</b>\n"
-        f"• IP Public: <code>{public_ip}</code>\n"
-        f"• IP Private: <code>{private_ip}</code>\n"
-        f"• Lệnh SSH:\n<code>ssh -i \"ssh-key-2026-11-01.key\" ubuntu@{public_ip}</code>\n\n"
-        f"✅ Workflow GitHub Actions sẽ tự động tắt để tránh tạo trùng."
-    )
+            log(f"Không lưu được {name}: {exc}")
 
 
 def load_worker_settings() -> dict | None:
@@ -454,33 +277,180 @@ def load_worker_settings() -> dict | None:
             if isinstance(data, dict):
                 merged = dict(DEFAULT_SETTINGS)
                 merged.update(data)
-                log(f"Đã đọc cài đặt từ Cloudflare Worker: window={merged['window_hours']}, interval={merged['retry_interval']}s, backoff429={merged['rate_limit_backoff']}s")
+                log(
+                    f"Đã đọc cài đặt từ Cloudflare Worker: window={merged['window_hours']}, "
+                    f"interval={merged['retry_interval']}s, backoff429={merged['rate_limit_backoff']}s"
+                )
                 return merged
     except Exception as exc:
         log(f"Không đọc được cài đặt từ Cloudflare Worker ({exc}); dùng fallback Object Storage.")
     return None
 
 
-def run_session(stack_id: str, region: str, session_minutes: int, override_interval: int | None, enforce_window: bool):
-    started_at = now_vn()
-    config, rm_client, compute_client, network_client, _, os_client = get_oci_clients(region=region)
-    tenancy_id = config["tenancy"]
+def is_within_window(window_hours: str) -> bool:
+    if window_hours == "off":
+        return False
+    if window_hours == "0-24":
+        return True
+    try:
+        start_h, end_h = [int(x) for x in window_hours.split("-", 1)]
+        cur_h = now_vn().hour
+        return (start_h <= cur_h < end_h) if start_h < end_h else (cur_h >= start_h or cur_h < end_h)
+    except ValueError:
+        return True
 
-    # 1. Ưu tiên đọc cài đặt từ Cloudflare Worker (chế độ Webhook tức thì); fallback Object Storage
-    worker_settings = load_worker_settings()
-    if worker_settings is not None:
-        settings = worker_settings
-    else:
-        store = RemoteSettings(os_client, tenancy_id)
-        settings = store.load()
-        settings = sync_telegram_menu(store, settings, config, compute_client, rm_client, stack_id)
+
+def check_existing_a1(tenancy_id: str, compute_client):
+    instances = compute_client.list_instances(compartment_id=tenancy_id).data
+    return [
+        inst for inst in instances
+        if inst.shape == TARGET_SHAPE and inst.lifecycle_state in ["RUNNING", "PROVISIONING", "STARTING"]
+    ]
+
+
+def get_instance_ips(compute_client, network_client, tenancy_id: str, instance_id: str):
+    public_ip, private_ip = "Đang cấp phát", "-"
+    try:
+        vnics = compute_client.list_vnic_attachments(compartment_id=tenancy_id, instance_id=instance_id).data
+        for vnic in vnics:
+            v = network_client.get_vnic(vnic.vnic_id).data
+            if v.public_ip:
+                public_ip = v.public_ip
+            if v.private_ip:
+                private_ip = v.private_ip
+            break
+    except Exception as ve:
+        log(f"Không lấy được IP: {ve}")
+    return public_ip, private_ip
+
+
+def discover_resources(tenancy_id: str, identity_client, compute_client, network_client):
+    """Tự động dò Availability Domain, Fault Domains, Public Subnet và Ubuntu 24.04 ARM64 mới nhất."""
+    ads = identity_client.list_availability_domains(tenancy_id).data
+    ad_fd_pairs = []
+    for ad in ads:
+        ad_fd_pairs.append((ad.name, None))
+        try:
+            fds = identity_client.list_fault_domains(tenancy_id, ad.name).data
+            for fd in fds:
+                ad_fd_pairs.append((ad.name, fd.name))
+        except Exception:
+            pass
+    if not ad_fd_pairs:
+        raise RuntimeError("Không tìm thấy Availability Domain nào.")
+
+    public_subnet = None
+    for vcn in network_client.list_vcns(tenancy_id).data:
+        for subnet in network_client.list_subnets(tenancy_id, vcn_id=vcn.id).data:
+            if not subnet.prohibit_public_ip_on_vnic:
+                public_subnet = subnet
+                break
+        if public_subnet:
+            break
+    if not public_subnet:
+        raise RuntimeError("Không tìm thấy Public Subnet trong VCN.")
+
+    images = compute_client.list_images(
+        tenancy_id,
+        operating_system="Canonical Ubuntu",
+        shape=TARGET_SHAPE,
+    ).data
+    chosen_image = None
+    for img in images:
+        if "24.04" in img.display_name and "Minimal" not in img.display_name and "aarch64" in img.display_name:
+            chosen_image = img
+            break
+    if not chosen_image:
+        for img in images:
+            if "Minimal" not in img.display_name:
+                chosen_image = img
+                break
+    if not chosen_image and images:
+        chosen_image = images[0]
+    if not chosen_image:
+        raise RuntimeError("Không tìm thấy image Ubuntu 24.04 ARM64.")
+
+    return {
+        "ad_fd_pairs": ad_fd_pairs,
+        "subnet_id": public_subnet.id,
+        "subnet_name": public_subnet.display_name,
+        "image_id": chosen_image.id,
+        "image_name": chosen_image.display_name,
+    }
+
+
+def compute_jitter_wait(base_seconds: int) -> int:
+    """Thêm độ lệch ngẫu nhiên nhẹ (VD: 300s -> 280..305s) giống thao tác tự nhiên."""
+    if base_seconds <= 60:
+        return base_seconds
+    low = max(60, base_seconds - min(20, int(base_seconds * 0.08)))
+    high = base_seconds + min(10, int(base_seconds * 0.04))
+    return random.randint(low, high)
+
+
+def build_victory_message(inst, public_ip, private_ip, region, journey: dict, retry_interval: int):
+    hit_time = now_vn()
+    started_ts = float(journey.get("started_ts") or time.time())
+    started_dt = dt.datetime.fromtimestamp(started_ts, VN_TZ)
+    total_duration = fmt_duration(time.time() - started_ts)
+
+    attempts = int(journey.get("attempts", 1))
+    out_cap = int(journey.get("out_of_capacity", 0))
+    timeouts = int(journey.get("timeouts", 0))
+    rate_lim = int(journey.get("rate_limits", 0))
+    interval_min = max(1, retry_interval // 60)
+
+    detail_parts = [f"{out_cap} lần 'Out of host capacity'"]
+    if timeouts:
+        detail_parts.append(f"{timeouts} lần hết thời gian chờ")
+    if rate_lim:
+        detail_parts.append(f"{rate_lim} lần bị chặn vì gọi quá nhanh")
+    detail_parts.append(f"lần thứ {attempts} trúng 🎯")
+
+    return (
+        f"🚀 <b>ĐÃ SĂN ĐƯỢC VPS ORACLE CLOUD MIỄN PHÍ</b>\n\n"
+        f"🖥️ <b>CẤU HÌNH</b>\n"
+        f"• Máy: {TARGET_SHAPE} (ARM Ampere)\n"
+        f"• CPU: {int(TARGET_OCPUS)} OCPU · RAM: {int(TARGET_RAM_GB)} GB\n"
+        f"• Ổ cứng: {TARGET_BOOT_GB} GB\n"
+        f"• Hệ điều hành: Ubuntu 24.04 LTS (ARM64)\n"
+        f"• Vùng: Singapore ({region})\n"
+        f"• Chi phí: 0 USD/tháng (Always Free)\n"
+        f"• IP Public: <code>{public_ip}</code> (<code>ssh ubuntu@{public_ip}</code>)\n"
+        f"• IP Private: <code>{private_ip}</code>\n"
+        f"• Availability Domain: <code>{inst.availability_domain}</code>\n"
+        f"• Instance OCID: <code>{inst.id}</code>\n\n"
+        f"⏱️ <b>HÀNH TRÌNH SĂN MÁY</b>\n"
+        f"• Bắt đầu: {started_dt.strftime('%H:%M ngày %d/%m/%Y')}\n"
+        f"• Có máy: {hit_time.strftime('%H:%M ngày %d/%m/%Y')}\n"
+        f"• Tổng thời gian: ~{total_duration}\n"
+        f"• Số lần thử: {attempts} lần (script tự động, {interval_min} phút/lần)\n"
+        f"• Kết quả trả về: {', '.join(detail_parts)}\n"
+        f"• Bot tự động chốt máy thành công ngay khi Oracle vừa nhả slot 🎯\n\n"
+        f"🔐 <b>ĐÃ CÀI SAU KHI CÓ MÁY</b>\n"
+        f"• Tắt đăng nhập mật khẩu, chỉ vào bằng SSH key, cấm root\n"
+        f"• Cài tường lửa UFW (chỉ mở cổng SSH 22) và Fail2ban chống dò mật khẩu\n"
+        f"• Tự cập nhật bản vá bảo mật mỗi ngày (unattended-upgrades)\n\n"
+        f"🔑 Lệnh SSH:\n<code>ssh -i \"ssh-key-2026-11-01.key\" ubuntu@{public_ip}</code>"
+    )
+
+
+def run_session(region: str, session_minutes: int, override_interval: int | None, enforce_window: bool):
+    config, compute_client, network_client, identity_client, os_client = get_oci_clients(region=region)
+    tenancy_id = config["tenancy"]
+    store = ObjectStore(os_client, tenancy_id)
+
+    # 1. Đọc cài đặt từ Cloudflare Worker (ưu tiên) hoặc Object Storage
+    settings = load_worker_settings()
+    if settings is None:
+        settings = store.load_json(SETTINGS_OBJECT, DEFAULT_SETTINGS)
 
     window_hours = settings.get("window_hours", "22-6")
     retry_interval = override_interval or int(settings.get("retry_interval", 300))
     rate_limit_backoff = int(settings.get("rate_limit_backoff", 300))
     notify_summary = bool(settings.get("notify_summary", False))
 
-    # 2. Kiểm tra khung giờ săn (khi chạy tự động)
+    # 2. Kiểm tra khung giờ săn
     if enforce_window:
         if window_hours == "off":
             log("Bot đang ở chế độ TẠM DỪNG (chọn từ menu Telegram). Bỏ qua phiên này.")
@@ -493,17 +463,8 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
             output_github("success", "false")
             return 0
 
-    log("=" * 65)
-    log("   ORACLE CLOUD A1 ALWAYS FREE HUNTER - GITHUB ACTIONS + TELE")
-    log("=" * 65)
-    log(f" - Stack ID: {stack_id}")
-    log(f" - Region: {region}")
-    log(f" - Khung giờ: {WINDOW_LABELS.get(window_hours, window_hours)}")
-    log(f" - Phiên tối đa: {session_minutes} phút | Nghỉ giữa nhịp: {retry_interval // 60} phút | 429 nghỉ: {rate_limit_backoff // 60} phút")
-    log("=" * 65)
-
-    # 3. Kiểm tra xem đã có máy A1 tạo từ trước chưa
-    existing_a1 = check_existing_a1(config, compute_client)
+    # 3. Kiểm tra đã có máy A1 chưa
+    existing_a1 = check_existing_a1(tenancy_id, compute_client)
     if existing_a1:
         inst = existing_a1[0]
         pub_ip, priv_ip = get_instance_ips(compute_client, network_client, tenancy_id, inst.id)
@@ -520,124 +481,170 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
         output_github("success", "true")
         return 0
 
+    # 4. Dò AD/FD, Public Subnet và Ubuntu 24.04 ARM64
+    res = discover_resources(tenancy_id, identity_client, compute_client, network_client)
+    ssh_pub_key = os.environ.get("SSH_PUBLIC_KEY", "").strip() or DEFAULT_SSH_PUBLIC_KEY
+    user_data_b64 = base64.b64encode(CLOUD_INIT_YAML.encode("utf-8")).decode("utf-8")
+
+    # Đọc thống kê hành trình tích lũy
+    journey = store.load_json(
+        STATS_OBJECT,
+        {
+            "started_ts": time.time(),
+            "attempts": 0,
+            "out_of_capacity": 0,
+            "timeouts": 0,
+            "rate_limits": 0,
+            "other_errors": 0,
+        },
+    )
+
+    log("=" * 68)
+    log("  ORACLE A1 DIRECT LAUNCHINSTANCE HUNTER (1s API + CLOUD-INIT)")
+    log("=" * 68)
+    log(f" - Region      : {region} | Subnet: {res['subnet_name']}")
+    log(f" - Image       : {res['image_name']}")
+    log(f" - Target      : {TARGET_SHAPE} ({int(TARGET_OCPUS)} OCPU / {int(TARGET_RAM_GB)} GB RAM / {TARGET_BOOT_GB} GB SSD)")
+    log(f" - Khung giờ   : {WINDOW_LABELS.get(window_hours, window_hours)}")
+    log(f" - Phiên tối đa: {session_minutes}p | Nhịp: ~{retry_interval // 60}p (jitter) | 429 nghỉ: {rate_limit_backoff // 60}p")
+    log(f" - Tích lũy    : đã thử {journey['attempts']} lần")
+    log("=" * 68)
+
     session_start = time.time()
     session_timeout = session_minutes * 60
-    stats = {"start_ts": session_start, "attempts": 0, "capacity": 0, "rate_limit": 0, "other": 0}
+    session_stats = {"attempts": 0, "capacity": 0, "timeouts": 0, "rate_limit": 0, "other": 0}
+    ad_fd_pairs = res["ad_fd_pairs"]
 
     while True:
         elapsed = time.time() - session_start
-        if stats["attempts"] > 0 and elapsed >= session_timeout:
+        if session_stats["attempts"] > 0 and elapsed >= session_timeout:
             break
 
-        try:
-            recent_jobs = rm_client.list_jobs(compartment_id=tenancy_id, stack_id=stack_id).data
-            active_jobs = [j for j in recent_jobs if j.lifecycle_state in ["ACCEPTED", "IN_PROGRESS"]]
-            if active_jobs:
-                log(f"⏳ Có Job {active_jobs[0].display_name} đang chạy, đợi 15s...")
-                time.sleep(15)
-                continue
-        except Exception as e:
-            log(f"Cảnh báo kiểm tra job cũ: {e}")
+        journey["attempts"] += 1
+        session_stats["attempts"] += 1
+        ad_name, fd_name = ad_fd_pairs[(journey["attempts"] - 1) % len(ad_fd_pairs)]
+        fd_label = fd_name or "Auto"
+        inst_name = f"vps-a1-sg-{now_vn().strftime('%Y%m%d')}"
 
-        stats["attempts"] += 1
-        job_name = f"a1-hunt-{now_vn().strftime('%Y%m%d-%H%M%S')}"
-        log(f"\n[Lần thử #{stats['attempts']} | Phút {int(elapsed // 60)}/{session_minutes}] Gửi lệnh Apply vào Stack...")
+        log(
+            f"Lần thử #{journey['attempts']} (phiên #{session_stats['attempts']}) -> "
+            f"AD={ad_name}, FD={fd_label}, Shape={TARGET_SHAPE} ({TARGET_OCPUS} OCPU / {TARGET_RAM_GB} GB)"
+        )
+
+        vnic_details = oci.core.models.CreateVnicDetails(
+            subnet_id=res["subnet_id"],
+            assign_public_ip=True,
+            display_name=f"{inst_name}-vnic",
+        )
+        source_details = oci.core.models.InstanceSourceViaImageDetails(
+            source_type="image",
+            image_id=res["image_id"],
+            boot_volume_size_in_gbs=TARGET_BOOT_GB,
+            boot_volume_vpus_per_gb=10,
+        )
+        launch_kwargs = {
+            "compartment_id": tenancy_id,
+            "availability_domain": ad_name,
+            "display_name": inst_name,
+            "shape": TARGET_SHAPE,
+            "shape_config": oci.core.models.LaunchInstanceShapeConfigDetails(
+                ocpus=TARGET_OCPUS,
+                memory_in_gbs=TARGET_RAM_GB,
+            ),
+            "create_vnic_details": vnic_details,
+            "source_details": source_details,
+            "metadata": {
+                "ssh_authorized_keys": ssh_pub_key,
+                "user_data": user_data_b64,
+            },
+        }
+        if fd_name:
+            launch_kwargs["fault_domain"] = fd_name
 
         hit_rate_limit = False
         try:
-            create_job_details = oci.resource_manager.models.CreateJobDetails(
-                stack_id=stack_id,
-                display_name=job_name,
-                operation="APPLY",
-                job_operation_details=oci.resource_manager.models.CreateApplyJobOperationDetails(
-                    execution_plan_strategy="AUTO_APPROVED"
-                ),
-            )
-            job = rm_client.create_job(create_job_details).data
-            job_id = job.id
+            resp = compute_client.launch_instance(oci.core.models.LaunchInstanceDetails(**launch_kwargs))
+            instance = resp.data
+            log(f"🎉 OCI chấp nhận LaunchInstance! Instance ID: {instance.id}")
+            store.save_json(STATS_OBJECT, journey)
 
-            while True:
+            # Chờ máy chuyển sang RUNNING để lấy IP Public (tối đa 3 phút)
+            for _ in range(18):
                 time.sleep(10)
-                current_job = rm_client.get_job(job_id).data
-                state = current_job.lifecycle_state
+                try:
+                    cur = compute_client.get_instance(instance.id).data
+                    if cur.lifecycle_state == "RUNNING":
+                        instance = cur
+                        break
+                except Exception:
+                    pass
 
-                if state == "SUCCEEDED":
-                    log("\n" + "=" * 65)
-                    log("🎉🎉🎉 CHÚC MỪNG! ĐÃ TẠO THÀNH CÔNG SERVER ARM A1! 🎉🎉🎉")
-                    log("=" * 65)
+            pub_ip, priv_ip = get_instance_ips(compute_client, network_client, tenancy_id, instance.id)
+            log(f"IP Public: {pub_ip} | IP Private: {priv_ip}")
+            msg = build_victory_message(instance, pub_ip, priv_ip, region, journey, retry_interval)
+            send_telegram(msg)
 
-                    time.sleep(5)
-                    active_a1 = check_existing_a1(config, compute_client)
-                    try:
-                        all_jobs = rm_client.list_jobs(compartment_id=tenancy_id, stack_id=stack_id).data
-                        total_applies = sum(1 for j in all_jobs if j.operation == "APPLY")
-                    except Exception:
-                        total_applies = stats["attempts"]
-
-                    if active_a1:
-                        inst = active_a1[0]
-                        pub_ip, priv_ip = get_instance_ips(compute_client, network_client, tenancy_id, inst.id)
-                        log(f" - Tên máy: {inst.display_name} ({inst.lifecycle_state})")
-                        log(f" - IP Public: {pub_ip} | IP Private: {priv_ip}")
-                        msg = build_victory_message(inst, pub_ip, priv_ip, region, total_applies, stats, started_at)
-                        send_telegram(msg)
-                    else:
-                        send_telegram(
-                            f"🚀 <b>ĐÃ SĂN ĐƯỢC VPS ORACLE ARM A1!</b>\n"
-                            f"Apply Job <code>{job_name}</code> đã SUCCEEDED tại {region}."
-                        )
-
-                    output_github("terminal", "true")
-                    output_github("success", "true")
-                    return 0
-
-                elif state in ["FAILED", "CANCELED"]:
-                    is_out_of_capacity = False
-                    is_rate_limited = False
-                    try:
-                        logs = rm_client.get_job_logs(job_id).data
-                        for entry in logs:
-                            msg = entry.message
-                            if "Out of host capacity" in msg or "500-InternalError" in msg:
-                                is_out_of_capacity = True
-                            if "TooManyRequests" in msg or "429" in msg:
-                                is_rate_limited = True
-                    except Exception:
-                        pass
-
-                    if is_out_of_capacity:
-                        stats["capacity"] += 1
-                        log("⏳ Oracle báo: Hết chỗ trống tạm thời (Out of host capacity).")
-                    elif is_rate_limited:
-                        stats["rate_limit"] += 1
-                        hit_rate_limit = True
-                        log(f"⚠️ Oracle cảnh báo tần suất (429). Nghỉ {rate_limit_backoff}s ({rate_limit_backoff // 60} phút)...")
-                    else:
-                        stats["other"] += 1
-                        log(f"⚠️ Job kết thúc với trạng thái: {state}")
-                    break
+            output_github("terminal", "true")
+            output_github("success", "true")
+            return 0
 
         except oci.exceptions.ServiceError as se:
-            if se.status == 429 or "Too many requests" in (se.message or ""):
-                stats["rate_limit"] += 1
+            msg_lower = (se.message or "").lower()
+            if "out of host capacity" in msg_lower or "out of capacity" in msg_lower:
+                journey["out_of_capacity"] += 1
+                session_stats["capacity"] += 1
+                log(f"Kết quả lần #{journey['attempts']}: [out_of_capacity] {se.code}: {se.message}")
+            elif se.status == 429 or "too many requests" in msg_lower:
+                journey["rate_limits"] += 1
+                session_stats["rate_limit"] += 1
                 hit_rate_limit = True
-                log(f"⚠️ Bị Rate Limit (HTTP 429). Nghỉ {rate_limit_backoff}s ({rate_limit_backoff // 60} phút)...")
+                log(f"Kết quả lần #{journey['attempts']}: [rate_limit 429] {se.message}")
+            elif se.status in (408, 502, 503, 504):
+                journey["timeouts"] += 1
+                session_stats["timeouts"] += 1
+                log(f"Kết quả lần #{journey['attempts']}: [timeout HTTP {se.status}] {se.message}")
             else:
-                stats["other"] += 1
-                log(f"Lỗi OCI Service ({se.status}): {se.message}")
-        except Exception as ex:
-            stats["other"] += 1
-            log(f"Lỗi ngoại lệ: {ex}")
+                journey["other_errors"] += 1
+                session_stats["other"] += 1
+                log(f"Kết quả lần #{journey['attempts']}: [error {se.status}] {se.code}: {se.message}")
+                if se.status in (400, 401, 403, 404) and any(
+                    k in msg_lower for k in ("limit", "quota", "notauthorized", "authentication")
+                ):
+                    store.save_json(STATS_OBJECT, journey)
+                    send_telegram(
+                        f"⚠️ <b>Bot dừng do lỗi cấu hình/hạn mức OCI:</b>\n"
+                        f"<code>{se.status} - {se.message}</code>"
+                    )
+                    output_github("terminal", "false")
+                    output_github("success", "false")
+                    return 2
 
-        wait_needed = rate_limit_backoff if hit_rate_limit else retry_interval
+        except oci.exceptions.RequestException as re_exc:
+            journey["timeouts"] += 1
+            session_stats["timeouts"] += 1
+            log(f"Kết quả lần #{journey['attempts']}: [timeout] {re_exc}")
+
+        except Exception as exc:
+            err_str = str(exc).lower()
+            if "timed out" in err_str or "timeout" in err_str:
+                journey["timeouts"] += 1
+                session_stats["timeouts"] += 1
+                log(f"Kết quả lần #{journey['attempts']}: [timeout] {exc}")
+            else:
+                journey["other_errors"] += 1
+                session_stats["other"] += 1
+                log(f"Kết quả lần #{journey['attempts']}: [exception] {exc}")
+
+        # Lưu tiến độ sau mỗi lần thử
+        store.save_json(STATS_OBJECT, journey)
+
+        wait_needed = rate_limit_backoff if hit_rate_limit else compute_jitter_wait(retry_interval)
         remaining = session_timeout - (time.time() - session_start)
-
-        # Nếu thời gian nghỉ >= thời gian còn lại của phiên (VD: chọn nhịp 30 phút), kết thúc phiên gọn để tiết kiệm phút GitHub
-        if remaining < wait_needed + 30:
-            log(f"Không đủ thời gian phiên cho lượt tiếp theo (cần nghỉ {wait_needed}s, còn {int(max(0, remaining))}s). Kết thúc phiên gọn.")
+        if remaining < wait_needed + 15:
+            log(f"Hết quỹ thời gian phiên (cần nghỉ {wait_needed}s, còn {int(max(0, remaining))}s). Kết thúc phiên gọn.")
             break
 
-        log(f"Chờ {wait_needed}s ({wait_needed // 60} phút) trước lượt tiếp theo...")
+        log(f"Nghỉ {wait_needed} giây trước lần thử tiếp theo...")
         try:
             time.sleep(wait_needed)
         except KeyboardInterrupt:
@@ -645,15 +652,18 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
             output_github("terminal", "false")
             return 0
 
-    log(f"\n[KẾT THÚC PHIÊN] Tổng thử: {stats['attempts']} lần (Hết chỗ: {stats['capacity']}, 429: {stats['rate_limit']}, Khác: {stats['other']}).")
+    log(
+        f"[KẾT THÚC PHIÊN] Phiên này: {session_stats['attempts']} lần "
+        f"(Hết chỗ: {session_stats['capacity']}, Timeout: {session_stats['timeouts']}, 429: {session_stats['rate_limit']}). "
+        f"Tích lũy: {journey['attempts']} lần."
+    )
     if notify_summary:
         send_telegram(
-            f"📊 <b>Kết thúc phiên săn</b>\n"
-            f"• Vùng: <code>{region}</code>\n"
-            f"• Số lần thử: {stats['attempts']} "
-            f"(Hết chỗ: {stats['capacity']} | 429: {stats['rate_limit']} | Khác: {stats['other']})\n"
-            f"• Trạng thái: Chưa có máy, sẽ tiếp tục theo lịch {WINDOW_LABELS.get(window_hours, window_hours)}.",
-            reply_markup=build_menu_keyboard(settings),
+            f"📊 <b>Kết thúc phiên săn ({session_minutes} phút)</b>\n"
+            f"• Phiên này: <b>{session_stats['attempts']} lần</b> "
+            f"(Hết chỗ: {session_stats['capacity']} | Timeout: {session_stats['timeouts']} | 429: {session_stats['rate_limit']})\n"
+            f"• Tổng tích lũy: <b>{journey['attempts']} lần</b>\n"
+            f"• Khung giờ: {WINDOW_LABELS.get(window_hours, window_hours)}"
         )
     output_github("terminal", "false")
     output_github("success", "false")
@@ -661,18 +671,17 @@ def run_session(stack_id: str, region: str, session_minutes: int, override_inter
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Oracle A1 Capacity Hunter (GitHub Actions + Telegram Menu)")
+    parser = argparse.ArgumentParser(description="Oracle A1 Direct LaunchInstance Hunter (GitHub Actions + Telegram)")
     parser.add_argument(
         "mode",
         nargs="?",
         default="tick",
-        choices=["tick", "send_menu", "test_telegram", "status"],
-        help="Mode: tick (săn), send_menu (đồng bộ & gửi bảng điều khiển Telegram), test_telegram, status",
+        choices=["tick", "test_telegram", "status"],
+        help="Mode: tick (săn VPS), test_telegram, status",
     )
-    parser.add_argument("--stack-id", default=STACK_ID, help="Stack OCID")
     parser.add_argument("--region", default=REGION, help="OCI Region")
     parser.add_argument("--session-minutes", type=int, default=45, help="Thời gian mỗi phiên săn (phút)")
-    parser.add_argument("--retry-interval", type=int, default=0, help="Ghi đè nhịp săn (0 = dùng cài đặt từ Telegram)")
+    parser.add_argument("--retry-interval", type=int, default=0, help="Ghi đè nhịp săn (0 = dùng cài đặt từ Cloudflare Worker)")
     parser.add_argument("--enforce-window", action="store_true", help="Áp dụng khung giờ đã chọn trên Telegram")
 
     args = parser.parse_args()
@@ -681,31 +690,24 @@ def main():
         ok = send_telegram(
             f"✅ <b>Kết nối GitHub Actions ➜ Telegram thành công!</b>\n"
             f"• Thời gian: {now_vn().strftime('%H:%M:%S ngày %d/%m/%Y')} (GMT+7)\n"
+            f"• Chế độ: <b>LaunchInstance trực tiếp (1s) + Cloud-init bảo mật</b>\n"
             f"• Vùng săn: <code>{args.region}</code>"
         )
         return 0 if ok else 1
 
-    config, rm_client, compute_client, _, identity_client, os_client = get_oci_clients(region=args.region)
-
-    if args.mode == "send_menu":
-        store = RemoteSettings(os_client, config["tenancy"])
-        settings = store.load()
-        settings = sync_telegram_menu(store, settings, config, compute_client, rm_client, args.stack_id)
-        store.save(settings)
-        ok = send_telegram(format_menu_text(settings), reply_markup=build_menu_keyboard(settings))
-        return 0 if ok else 1
-
     if args.mode == "status":
+        config, compute_client, network_client, identity_client, os_client = get_oci_clients(region=args.region)
         user = identity_client.get_user(config["user"]).data
         log(f"User: {user.name} ({user.lifecycle_state})")
-        existing = check_existing_a1(config, compute_client)
+        existing = check_existing_a1(config["tenancy"], compute_client)
         log(f"Số máy A1 đang chạy: {len(existing)}")
-        store = RemoteSettings(os_client, config["tenancy"])
-        log(f"Cài đặt hiện tại: {store.load()}")
+        res = discover_resources(config["tenancy"], identity_client, compute_client, network_client)
+        log(f"Auto-discover OK: image={res['image_name']}, subnet={res['subnet_name']}, targets={len(res['ad_fd_pairs'])}")
+        store = ObjectStore(os_client, config["tenancy"])
+        log(f"Journey stats: {store.load_json(STATS_OBJECT, {})}")
         return 0
 
     return run_session(
-        stack_id=args.stack_id,
         region=args.region,
         session_minutes=args.session_minutes,
         override_interval=args.retry_interval if args.retry_interval > 0 else None,

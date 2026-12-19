@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "tick: săn VPS | send_menu: gửi menu chọn giờ về Tele | test_telegram: test Tele | status: kiểm tra"
+        description: "tick: săn VPS | test_telegram: test Tele | status: kiểm tra OCI"
         type: choice
-        options: [tick, send_menu, test_telegram, status]
+        options: [tick, test_telegram, status]
         default: tick
       session_minutes:
         description: "Thời gian phiên săn (phút)"
