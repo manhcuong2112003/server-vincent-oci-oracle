@@ -27,9 +27,8 @@ except ImportError:
     print("[ERROR] Thư viện 'oci' chưa được cài đặt. Vui lòng chạy: pip install oci")
     sys.exit(1)
 
-STACK_ID = "ocid1.ormstack.oc1.ap-singapore-1.amaaaaaagpymwhaatowy44ouukibise6bcbe5zgjtkau2bkxk5olkstupzua"
 REGION = "ap-singapore-1"
-STATE_BUCKET = "vincent-a1-state-" + STACK_ID[-8:]
+STATE_BUCKET = "vincent-a1-state-kstupzua"
 SETTINGS_OBJECT = "hunter_settings.json"
 STATS_OBJECT = "hunter_stats.json"
 VN_TZ = dt.timezone(dt.timedelta(hours=7))
@@ -268,16 +267,19 @@ class ObjectStore:
         return data
 
     def save_json(self, name: str, data: dict):
+        raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         try:
-            self._ensure_bucket()
-            raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             self.os_client.put_object(
-                self.namespace,
-                self.bucket,
-                name,
-                raw,
-                content_type="application/json",
+                self.namespace, self.bucket, name, raw, content_type="application/json"
             )
+        except oci.exceptions.ServiceError as exc:
+            if exc.status == 404:
+                self._ensure_bucket()
+                self.os_client.put_object(
+                    self.namespace, self.bucket, name, raw, content_type="application/json"
+                )
+            else:
+                log(f"Không lưu được {name} ({exc.status}): {exc.message}")
         except Exception as exc:
             log(f"Không lưu được {name}: {exc}")
 
@@ -474,12 +476,10 @@ def build_victory_message(target_key: str, inst, public_ip, private_ip, region, 
     )
 
 
-def desired_targets_from_mode(target_mode: str) -> list[str]:
-    if target_mode == "arm":
-        return ["arm"]
-    if target_mode == "amd":
-        return ["amd"]
-    return ["arm", "amd"]
+def compute_rate_limit_wait(base_backoff: int, consecutive_429: int) -> int:
+    """Lùi cấp số nhân khi dính 429 liên tiếp (1x -> 2x -> 4x) + jitter để tránh bị Oracle khóa tần suất."""
+    factor = 2 ** min(max(0, consecutive_429 - 1), 2)
+    return base_backoff * factor + random.randint(15, 45)
 
 
 def run_session(region: str, session_minutes: int, override_interval: int | None, enforce_window: bool):
@@ -513,7 +513,7 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
 
     # Kiểm tra các máy đã có theo mục tiêu
     active_map = list_active_by_shape(tenancy_id, compute_client)
-    desired = desired_targets_from_mode(target_mode)
+    desired = ["arm"] if target_mode == "arm" else (["amd"] if target_mode == "amd" else ["arm", "amd"])
     pending_targets = [k for k in desired if not active_map.get(k)]
 
     if not pending_targets:
@@ -564,15 +564,16 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
     session_timeout = session_minutes * 60
     session_stats = {"attempts": 0, "capacity": 0, "timeouts": 0, "rate_limit": 0, "other": 0}
     ad_fd_pairs = res["ad_fd_pairs"]
+    consecutive_429 = 0
 
-    while pending_targets:
-        elapsed = time.time() - session_start
-        if session_stats["attempts"] > 0 and elapsed >= session_timeout:
-            break
+    try:
+        while pending_targets:
+            elapsed = time.time() - session_start
+            if session_stats["attempts"] > 0 and elapsed >= session_timeout:
+                break
 
-        hit_rate_limit = False
-
-        for idx, t_key in enumerate(list(pending_targets)):
+            # Luân phiên 1 mục tiêu mỗi nhịp (không bắn kép 2 lệnh cách nhau 10s gây 429)
+            t_key = pending_targets[journey["attempts"] % len(pending_targets)]
             spec = TARGETS[t_key]
             journey["attempts"] += 1
             session_stats["attempts"] += 1
@@ -616,11 +617,12 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
             if fd_name:
                 launch_kwargs["fault_domain"] = fd_name
 
+            hit_rate_limit = False
             try:
                 resp = compute_client.launch_instance(oci.core.models.LaunchInstanceDetails(**launch_kwargs))
+                consecutive_429 = 0
                 instance = resp.data
                 log(f"🎉 OCI chấp nhận LaunchInstance [{t_key.upper()}]! Instance ID: {instance.id}")
-                store.save_json(STATS_OBJECT, journey)
 
                 for _ in range(18):
                     time.sleep(10)
@@ -647,27 +649,32 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
             except oci.exceptions.ServiceError as se:
                 msg_lower = (se.message or "").lower()
                 if "out of host capacity" in msg_lower or "out of capacity" in msg_lower:
+                    consecutive_429 = 0
                     journey["out_of_capacity"] += 1
                     session_stats["capacity"] += 1
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [out_of_capacity] {se.message}")
                 elif se.status == 429 or "too many requests" in msg_lower:
+                    consecutive_429 += 1
                     journey["rate_limits"] += 1
                     session_stats["rate_limit"] += 1
                     hit_rate_limit = True
-                    log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [rate_limit 429] {se.message}")
-                    break  # Dừng vòng con ngay để nghỉ 429
+                    log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [rate_limit 429 #{consecutive_429}] {se.message}")
+                    if consecutive_429 >= 3:
+                        log("🛡️ Dính 429 3 lần liên tiếp — dừng sớm phiên này để hạ nhiệt hoàn toàn với Oracle.")
+                        break
                 elif se.status in (408, 502, 503, 504):
+                    consecutive_429 = 0
                     journey["timeouts"] += 1
                     session_stats["timeouts"] += 1
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [timeout HTTP {se.status}] {se.message}")
                 else:
+                    consecutive_429 = 0
                     journey["other_errors"] += 1
                     session_stats["other"] += 1
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [error {se.status}] {se.code}: {se.message}")
                     if se.status in (400, 401, 403, 404) and any(
                         k in msg_lower for k in ("limit", "quota", "notauthorized", "authentication")
                     ):
-                        store.save_json(STATS_OBJECT, journey)
                         send_telegram(
                             f"⚠️ <b>Lỗi cấu hình/hạn mức OCI ({t_key.upper()}):</b>\n"
                             f"<code>{se.status} - {se.message}</code>"
@@ -694,27 +701,26 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                     session_stats["other"] += 1
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [exception] {exc}")
 
-            # Nếu săn cả 2 (ARM + AMD), giãn cách nhẹ 10s giữa 2 lệnh trong cùng 1 nhịp để tránh 429
-            if idx < len(pending_targets) - 1 and not hit_rate_limit:
-                time.sleep(10)
+            wait_needed = (
+                compute_rate_limit_wait(rate_limit_backoff, consecutive_429)
+                if hit_rate_limit
+                else compute_jitter_wait(retry_interval)
+            )
+            remaining = session_timeout - (time.time() - session_start)
+            if remaining < wait_needed + 15:
+                log(f"Hết quỹ thời gian phiên (cần nghỉ {wait_needed}s, còn {int(max(0, remaining))}s). Kết thúc phiên gọn.")
+                break
 
+            log(f"Nghỉ {wait_needed} giây trước lần thử tiếp theo...")
+            try:
+                time.sleep(wait_needed)
+            except KeyboardInterrupt:
+                log("Người dùng bấm dừng.")
+                output_github("terminal", "false")
+                return 0
+    finally:
+        # Lưu thống kê 1 lần cuối phiên (giảm ~65% lệnh API gọi sang OCI Object Storage)
         store.save_json(STATS_OBJECT, journey)
-        if not pending_targets:
-            break
-
-        wait_needed = rate_limit_backoff if hit_rate_limit else compute_jitter_wait(retry_interval)
-        remaining = session_timeout - (time.time() - session_start)
-        if remaining < wait_needed + 15:
-            log(f"Hết quỹ thời gian phiên (cần nghỉ {wait_needed}s, còn {int(max(0, remaining))}s). Kết thúc phiên gọn.")
-            break
-
-        log(f"Nghỉ {wait_needed} giây trước lần thử tiếp theo...")
-        try:
-            time.sleep(wait_needed)
-        except KeyboardInterrupt:
-            log("Người dùng bấm dừng.")
-            output_github("terminal", "false")
-            return 0
 
     log(
         f"[KẾT THÚC PHIÊN] Phiên này: {session_stats['attempts']} lần "

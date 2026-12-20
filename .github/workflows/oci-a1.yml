@@ -14,9 +14,7 @@ on:
         description: "Thời gian phiên săn (phút)"
         type: number
         default: 45
-  schedule:
-    # Thức dậy mỗi 30 phút để đọc nút bấm Telegram; chỉ săn khi đúng khung giờ đã chọn trên Tele
-    - cron: '*/30 * * * *'
+  # Lịch chạy 24/7 do Cloudflare Worker Cron (*/15 * * * *) điều phối chính xác từng giây.
 
 permissions:
   contents: read
