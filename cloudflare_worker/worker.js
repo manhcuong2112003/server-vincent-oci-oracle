@@ -1,9 +1,8 @@
 /**
- * Cloudflare Worker: Telegram Webhook tức thì + Cron Trigger nối đuôi 24/7 cho GitHub Actions
- * - Nhận bấm nút Telegram tức thì (< 0.5s), lưu cài đặt vào Cloudflare KV (SETTINGS_KV).
- * - Cron Trigger mỗi 15 phút: kiểm tra khung giờ VN & trạng thái GitHub Actions;
- *   nếu chưa có phiên nào đang chạy thì lập tức kích hoạt phiên săn 45 phút mới!
- * - Nút "🚀 Săn ngay" trên Telegram kích hoạt GitHub Actions ngay lập tức.
+ * Cloudflare Worker: Telegram Webhook tức thì + Cron Trigger 24/7 + Thống kê realtime
+ * - Lưu cài đặt (hunter_settings) và thống kê từ mốc đổi cấu hình gần nhất (hunter_stats) trong SETTINGS_KV.
+ * - Nút "📊 Thống kê" hiển thị ngay tiến độ tính từ lần đổi khung giờ/cấu hình gần nhất.
+ * - shortcut: Cloudflare Free KV giới hạn 1.000 lượt ghi/ngày (~288 lượt/ngày ở nhịp 5p); nếu chạy nhanh hơn 2p nên gộp 3 lần ghi 1 lần.
  */
 
 const GH_OWNER = "manhcuong2112003";
@@ -16,6 +15,7 @@ const DEFAULT_SETTINGS = {
   retry_interval: 300,
   rate_limit_backoff: 300,
   notify_summary: false,
+  config_updated_at: 0,
 };
 
 const TARGET_LABELS = {
@@ -35,14 +35,26 @@ const WINDOW_LABELS = {
 const VALID_INTERVALS = new Set([120, 300, 600, 1800]);
 const VALID_BACKOFFS = new Set([180, 300, 600]);
 
-function nowVNDate() {
-  return new Date(Date.now() + 7 * 3600 * 1000);
+function nowVNDate(ms = Date.now()) {
+  return new Date(ms + 7 * 3600 * 1000);
 }
 
-function nowVNString() {
-  const vn = nowVNDate();
+function fmtVN(ms = Date.now()) {
+  const vn = nowVNDate(ms);
   const pad = (n) => String(n).padStart(2, "0");
   return `${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())} ${pad(vn.getUTCDate())}/${pad(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}`;
+}
+
+function fmtDuration(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const parts = [];
+  if (days) parts.push(`${days} ngày`);
+  if (hours) parts.push(`${hours} tiếng`);
+  if (mins || !parts.length) parts.push(`${mins} phút`);
+  return parts.join(" ");
 }
 
 function isWithinWindow(windowHours) {
@@ -54,6 +66,19 @@ function isWithinWindow(windowHours) {
   const endH = Number(parts[1]);
   const curH = nowVNDate().getUTCHours();
   return startH < endH ? (curH >= startH && curH < endH) : (curH >= startH || curH < endH);
+}
+
+function emptyStats(startedAt = Date.now()) {
+  return {
+    started_at: startedAt,
+    attempts: 0,
+    out_of_capacity: 0,
+    timeouts: 0,
+    rate_limits: 0,
+    other_errors: 0,
+    last_attempt_at: null,
+    last_result: "Chưa có lượt thử nào kể từ lúc đổi cấu hình",
+  };
 }
 
 async function loadSettings(env) {
@@ -73,6 +98,23 @@ async function saveSettings(env, settings) {
   return true;
 }
 
+async function loadStats(env, fallbackStart = Date.now()) {
+  if (!env.SETTINGS_KV) return emptyStats(fallbackStart);
+  try {
+    const raw = await env.SETTINGS_KV.get("hunter_stats", "json");
+    if (raw && typeof raw === "object") {
+      return { ...emptyStats(fallbackStart), ...raw };
+    }
+  } catch (_) {}
+  return emptyStats(fallbackStart);
+}
+
+async function saveStats(env, stats) {
+  if (!env.SETTINGS_KV) return false;
+  await env.SETTINGS_KV.put("hunter_stats", JSON.stringify(stats));
+  return true;
+}
+
 async function ghRequest(env, path, method = "GET", body = null) {
   const headers = {
     Authorization: `Bearer ${env.GH_PAT}`,
@@ -81,12 +123,11 @@ async function ghRequest(env, path, method = "GET", body = null) {
     "X-GitHub-Api-Version": "2022-11-28",
   };
   if (body) headers["Content-Type"] = "application/json";
-  const resp = await fetch(`https://api.github.com${path}`, {
+  return fetch(`https://api.github.com${path}`, {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
   });
-  return resp;
 }
 
 async function dispatchGitHubHunter(env, force = false) {
@@ -102,7 +143,6 @@ async function dispatchGitHubHunter(env, force = false) {
     }
   }
 
-  // Kiểm tra workflow còn active không (nếu đã săn trúng thì workflow đã tự disable)
   const wfResp = await ghRequest(env, `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}`);
   if (wfResp.ok) {
     const wf = await wfResp.json();
@@ -111,7 +151,6 @@ async function dispatchGitHubHunter(env, force = false) {
     }
   }
 
-  // Kiểm tra xem có phiên nào đang chạy hoặc đang chờ không
   const runsResp = await ghRequest(
     env,
     `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/runs?per_page=3`
@@ -126,7 +165,6 @@ async function dispatchGitHubHunter(env, force = false) {
     }
   }
 
-  // Kích hoạt phiên săn 45 phút mới
   const dispResp = await ghRequest(
     env,
     `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/dispatches`,
@@ -177,9 +215,9 @@ function buildKeyboard(settings) {
         { text: mark(backoff === 600, "🛡️ 429 nghỉ 10p"), callback_data: "set_backoff:600" },
       ],
       [
+        { text: "📊 Thống kê", callback_data: "show_stats" },
         { text: "🚀 Săn ngay", callback_data: "trigger_now" },
         { text: `🔔 Báo phiên: ${summary ? "BẬT" : "TẮT"}`, callback_data: "toggle_summary" },
-        { text: "🔄 Làm mới", callback_data: "refresh_menu" },
       ],
     ],
   };
@@ -200,8 +238,22 @@ function formatMenuText(settings, note = "") {
     `• Nghỉ giữa các nhịp: <b>${intervalMin} phút</b> (${settings.retry_interval}s)\n` +
     `• Khi Oracle báo 429: <b>nghỉ ${backoffMin} phút</b> (${settings.rate_limit_backoff}s)\n` +
     `• Báo tóm tắt cuối phiên: <b>${summaryStr}</b>\n` +
-    `• Cập nhật: ${nowVNString()} (GMT+7)\n\n` +
-    `<i>⚡ Cloudflare Cron nối đuôi liên tục (kiểm tra mỗi 15p — không còn bị GitHub delay!)</i>`
+    `• Cập nhật: ${fmtVN()} (GMT+7)\n\n` +
+    `<i>⚡ Bấm 📊 Thống kê bất cứ lúc nào để xem số liệu từ mốc đổi cấu hình gần nhất.</i>`
+  );
+}
+
+function formatStatsBlock(settings, stats) {
+  const startedAt = stats.started_at || settings.config_updated_at || Date.now();
+  const elapsed = fmtDuration(Date.now() - startedAt);
+  const lastAt = stats.last_attempt_at ? fmtVN(stats.last_attempt_at) : "Chưa có";
+  return (
+    `📊 <b>THỐNG KÊ TỪ MỐC CẤU HÌNH GẦN NHẤT</b>\n` +
+    `• Mốc bắt đầu: <b>${fmtVN(startedAt)}</b> (đã chạy ${elapsed})\n` +
+    `• Tổng số lần thử: <b>${stats.attempts}</b> ` +
+    `(Hết chỗ: ${stats.out_of_capacity} | 429: ${stats.rate_limits} | Timeout: ${stats.timeouts} | Khác: ${stats.other_errors})\n` +
+    `• Lần thử gần nhất: ${lastAt}\n` +
+    `• Kết quả gần nhất: <code>${stats.last_result || "-"}</code>`
   );
 }
 
@@ -215,7 +267,6 @@ async function tgCall(env, method, payload) {
 }
 
 export default {
-  // Cron Trigger chạy mỗi 15 phút (chính xác từng giây) để giữ GitHub Actions săn nối đuôi liên tục
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       dispatchGitHubHunter(env, false).then((res) => {
@@ -238,6 +289,37 @@ export default {
       }
       const settings = await loadSettings(env);
       return new Response(JSON.stringify(settings), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    // Nhận cập nhật thống kê realtime sau mỗi lần thử từ GitHub Actions
+    if (request.method === "POST" && url.pathname === "/stats") {
+      const auth = request.headers.get("X-Auth-Token") || "";
+      if (!env.TELEGRAM_BOT_TOKEN || auth !== env.TELEGRAM_BOT_TOKEN) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const body = await request.json().catch(() => null);
+      if (!body) return new Response("Bad Request", { status: 400 });
+
+      const settings = await loadSettings(env);
+      // Nếu người dùng vừa đổi cấu hình sau khi phiên cũ bắt đầu, bỏ qua số liệu phiên cũ
+      if (settings.config_updated_at && body.config_updated_at && Number(body.config_updated_at) < Number(settings.config_updated_at)) {
+        return new Response(JSON.stringify({ ignored: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+
+      const stats = await loadStats(env, settings.config_updated_at || Date.now());
+      stats.attempts += Number(body.attempts || 0);
+      stats.out_of_capacity += Number(body.out_of_capacity || 0);
+      stats.timeouts += Number(body.timeouts || 0);
+      stats.rate_limits += Number(body.rate_limits || 0);
+      stats.other_errors += Number(body.other_errors || 0);
+      stats.last_attempt_at = Date.now();
+      if (body.last_result) stats.last_result = String(body.last_result).slice(0, 140);
+      await saveStats(env, stats);
+
+      return new Response(JSON.stringify({ ok: true, stats }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
@@ -266,10 +348,15 @@ export default {
         allowed_updates: ["message", "callback_query"],
       });
       const settings = await loadSettings(env);
+      if (!settings.config_updated_at) {
+        settings.config_updated_at = Date.now();
+        await saveSettings(env, settings);
+        await saveStats(env, emptyStats(settings.config_updated_at));
+      }
       if (env.TELEGRAM_CHAT_ID) {
         await tgCall(env, "sendMessage", {
           chat_id: env.TELEGRAM_CHAT_ID,
-          text: formatMenuText(settings, "🚀 <b>Đã bật chế độ 24/7 TURBO (Cloudflare Cron nối đuôi GitHub Actions)!</b>"),
+          text: formatMenuText(settings, "📊 <b>Đã thêm nút Thống kê realtime (tính từ mốc đổi cấu hình gần nhất)!</b>"),
           parse_mode: "HTML",
           reply_markup: buildKeyboard(settings),
         });
@@ -295,8 +382,13 @@ export default {
         const data = cb.data || "";
         let toast = "Đã cập nhật!";
         let note = "";
+        let resetStats = false;
 
-        if (data === "trigger_now") {
+        if (data === "show_stats") {
+          const stats = await loadStats(env, settings.config_updated_at || Date.now());
+          toast = `Đã thử ${stats.attempts} lần`;
+          note = formatStatsBlock(settings, stats);
+        } else if (data === "trigger_now") {
           const res = await dispatchGitHubHunter(env, true);
           toast = res.ok ? "🚀 Đã bấm chạy!" : res.reason;
           note = res.ok ? `🚀 <b>${res.reason}</b>` : `ℹ️ ${res.reason}`;
@@ -304,40 +396,46 @@ export default {
           const val = data.split(":")[1];
           if (TARGET_LABELS[val]) {
             settings.target_mode = val;
+            resetStats = true;
             toast = `Mục tiêu: ${TARGET_LABELS[val]}`;
-            note = `✅ Đã đổi mục tiêu ➜ <b>${TARGET_LABELS[val]}</b>`;
+            note = `✅ Đã đổi mục tiêu ➜ <b>${TARGET_LABELS[val]}</b>\n🔄 Đã đặt lại mốc thống kê từ bây giờ.`;
           }
         } else if (data.startsWith("set_window:")) {
           const val = data.split(":")[1];
           if (WINDOW_LABELS[val]) {
             settings.window_hours = val;
+            resetStats = true;
             toast = `Khung giờ: ${WINDOW_LABELS[val]}`;
-            note = `✅ Đã chuyển khung giờ ➜ <b>${WINDOW_LABELS[val]}</b>`;
+            note = `✅ Đã chuyển khung giờ ➜ <b>${WINDOW_LABELS[val]}</b>\n🔄 Đã đặt lại mốc thống kê từ bây giờ.`;
           }
         } else if (data.startsWith("set_interval:")) {
           const val = Number(data.split(":")[1]);
           if (VALID_INTERVALS.has(val)) {
             settings.retry_interval = val;
+            resetStats = true;
             toast = `Nhịp săn: ${val / 60} phút`;
-            note = `✅ Đã đổi nghỉ giữa các nhịp ➜ <b>${val / 60} phút</b>`;
+            note = `✅ Đã đổi nghỉ giữa các nhịp ➜ <b>${val / 60} phút</b>\n🔄 Đã đặt lại mốc thống kê từ bây giờ.`;
           }
         } else if (data.startsWith("set_backoff:")) {
           const val = Number(data.split(":")[1]);
           if (VALID_BACKOFFS.has(val)) {
             settings.rate_limit_backoff = val;
+            resetStats = true;
             toast = `429 nghỉ: ${val / 60} phút`;
-            note = `✅ Đã đổi thời gian nghỉ 429 ➜ <b>${val / 60} phút</b>`;
+            note = `✅ Đã đổi thời gian nghỉ 429 ➜ <b>${val / 60} phút</b>\n🔄 Đã đặt lại mốc thống kê từ bây giờ.`;
           }
         } else if (data === "toggle_summary") {
           settings.notify_summary = !settings.notify_summary;
           toast = `Báo phiên: ${settings.notify_summary ? "BẬT" : "TẮT"}`;
           note = `✅ Báo cuối phiên ➜ <b>${settings.notify_summary ? "BẬT" : "TẮT"}</b>`;
-        } else if (data === "refresh_menu") {
-          toast = "Đã làm mới!";
+          await saveSettings(env, settings);
         }
 
-        if (data !== "trigger_now" && data !== "refresh_menu") {
+        if (resetStats) {
+          const nowMs = Date.now();
+          settings.config_updated_at = nowMs;
           await saveSettings(env, settings);
+          await saveStats(env, emptyStats(nowMs));
         }
 
         await tgCall(env, "answerCallbackQuery", { callback_query_id: cb.id, text: toast });
@@ -356,11 +454,12 @@ export default {
         if (ownerId && chatId !== ownerId) return new Response("OK");
 
         const cmd = update.message.text.trim().toLowerCase().split(/\s+/)[0].split("@")[0];
-        if (cmd === "/start" || cmd === "/menu" || cmd === "/help") {
+        if (cmd === "/start" || cmd === "/menu" || cmd === "/help" || cmd === "/stats") {
           const settings = await loadSettings(env);
+          const note = cmd === "/stats" ? formatStatsBlock(settings, await loadStats(env, settings.config_updated_at || Date.now())) : "";
           await tgCall(env, "sendMessage", {
             chat_id: chatId,
-            text: formatMenuText(settings),
+            text: formatMenuText(settings, note),
             parse_mode: "HTML",
             reply_markup: buildKeyboard(settings),
           });

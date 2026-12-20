@@ -312,6 +312,34 @@ def load_worker_settings() -> dict | None:
     return None
 
 
+def push_worker_stats(config_updated_at: int, delta: dict, last_result: str):
+    """Đẩy số liệu từng lần thử lên Cloudflare Worker để nút 📊 Thống kê luôn cập nhật realtime."""
+    worker_url = os.environ.get("WORKER_SETTINGS_URL", "").strip().rstrip("/")
+    token, _ = tg_credentials()
+    if not worker_url or not token:
+        return
+    base = worker_url[:-9] if worker_url.endswith("/settings") else worker_url
+    payload = {
+        "config_updated_at": int(config_updated_at or 0),
+        "attempts": int(delta.get("attempts", 0)),
+        "out_of_capacity": int(delta.get("out_of_capacity", 0)),
+        "timeouts": int(delta.get("timeouts", 0)),
+        "rate_limits": int(delta.get("rate_limits", 0)),
+        "other_errors": int(delta.get("other_errors", 0)),
+        "last_result": last_result,
+    }
+    req = urllib.request.Request(
+        f"{base}/stats",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Auth-Token": token, "User-Agent": "OracleA1Hunter/1.0"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception as exc:
+        log(f"Không đẩy được thống kê lên Worker: {exc}")
+
+
 def is_within_window(window_hours: str) -> bool:
     if window_hours == "off":
         return False
@@ -498,6 +526,7 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
     retry_interval = override_interval or int(settings.get("retry_interval", 300))
     rate_limit_backoff = int(settings.get("rate_limit_backoff", 300))
     notify_summary = bool(settings.get("notify_summary", False))
+    config_updated_at = int(settings.get("config_updated_at", 0) or 0)
 
     if enforce_window:
         if window_hours == "off":
@@ -618,10 +647,14 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                 launch_kwargs["fault_domain"] = fd_name
 
             hit_rate_limit = False
+            attempt_delta = {"attempts": 1, "out_of_capacity": 0, "timeouts": 0, "rate_limits": 0, "other_errors": 0}
+            attempt_result = ""
             try:
                 resp = compute_client.launch_instance(oci.core.models.LaunchInstanceDetails(**launch_kwargs))
                 consecutive_429 = 0
                 instance = resp.data
+                attempt_result = f"[{t_key.upper()}] TRÚNG VPS 🎯"
+                push_worker_stats(config_updated_at, attempt_delta, attempt_result)
                 log(f"🎉 OCI chấp nhận LaunchInstance [{t_key.upper()}]! Instance ID: {instance.id}")
 
                 for _ in range(18):
@@ -652,29 +685,39 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                     consecutive_429 = 0
                     journey["out_of_capacity"] += 1
                     session_stats["capacity"] += 1
+                    attempt_delta["out_of_capacity"] = 1
+                    attempt_result = f"[{t_key.upper()}] Out of host capacity ({fd_label})"
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [out_of_capacity] {se.message}")
                 elif se.status == 429 or "too many requests" in msg_lower:
                     consecutive_429 += 1
                     journey["rate_limits"] += 1
                     session_stats["rate_limit"] += 1
+                    attempt_delta["rate_limits"] = 1
+                    attempt_result = f"[{t_key.upper()}] Rate limit 429 (#{consecutive_429})"
                     hit_rate_limit = True
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [rate_limit 429 #{consecutive_429}] {se.message}")
                     if consecutive_429 >= 3:
+                        push_worker_stats(config_updated_at, attempt_delta, attempt_result)
                         log("🛡️ Dính 429 3 lần liên tiếp — dừng sớm phiên này để hạ nhiệt hoàn toàn với Oracle.")
                         break
                 elif se.status in (408, 502, 503, 504):
                     consecutive_429 = 0
                     journey["timeouts"] += 1
                     session_stats["timeouts"] += 1
+                    attempt_delta["timeouts"] = 1
+                    attempt_result = f"[{t_key.upper()}] Timeout HTTP {se.status}"
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [timeout HTTP {se.status}] {se.message}")
                 else:
                     consecutive_429 = 0
                     journey["other_errors"] += 1
                     session_stats["other"] += 1
+                    attempt_delta["other_errors"] = 1
+                    attempt_result = f"[{t_key.upper()}] Lỗi {se.status}: {se.code}"
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [error {se.status}] {se.code}: {se.message}")
                     if se.status in (400, 401, 403, 404) and any(
                         k in msg_lower for k in ("limit", "quota", "notauthorized", "authentication")
                     ):
+                        push_worker_stats(config_updated_at, attempt_delta, attempt_result)
                         send_telegram(
                             f"⚠️ <b>Lỗi cấu hình/hạn mức OCI ({t_key.upper()}):</b>\n"
                             f"<code>{se.status} - {se.message}</code>"
@@ -688,6 +731,8 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
             except oci.exceptions.RequestException as re_exc:
                 journey["timeouts"] += 1
                 session_stats["timeouts"] += 1
+                attempt_delta["timeouts"] = 1
+                attempt_result = f"[{t_key.upper()}] Timeout kết nối"
                 log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [timeout] {re_exc}")
 
             except Exception as exc:
@@ -695,11 +740,17 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                 if "timed out" in err_str or "timeout" in err_str:
                     journey["timeouts"] += 1
                     session_stats["timeouts"] += 1
+                    attempt_delta["timeouts"] = 1
+                    attempt_result = f"[{t_key.upper()}] Timeout"
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [timeout] {exc}")
                 else:
                     journey["other_errors"] += 1
                     session_stats["other"] += 1
+                    attempt_delta["other_errors"] = 1
+                    attempt_result = f"[{t_key.upper()}] Lỗi ngoại lệ"
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [exception] {exc}")
+
+            push_worker_stats(config_updated_at, attempt_delta, attempt_result)
 
             wait_needed = (
                 compute_rate_limit_wait(rate_limit_backoff, consecutive_429)
