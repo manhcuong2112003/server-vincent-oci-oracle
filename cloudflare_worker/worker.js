@@ -1,13 +1,18 @@
 /**
- * Cloudflare Worker: Telegram Webhook tức thì (< 0.5s) cho Bot Săn VPS Oracle Cloud
- * - Hỗ trợ chọn mục tiêu: ARM (2C/12G), AMD (1C/1G), hoặc Cả 2 (ARM + AMD).
- * - Lưu cài đặt vào Cloudflare KV (binding: SETTINGS_KV).
- * - GitHub Actions đọc cài đặt qua GET /settings (xác thực bằng X-Auth-Token = TELEGRAM_BOT_TOKEN).
+ * Cloudflare Worker: Telegram Webhook tức thì + Cron Trigger nối đuôi 24/7 cho GitHub Actions
+ * - Nhận bấm nút Telegram tức thì (< 0.5s), lưu cài đặt vào Cloudflare KV (SETTINGS_KV).
+ * - Cron Trigger mỗi 15 phút: kiểm tra khung giờ VN & trạng thái GitHub Actions;
+ *   nếu chưa có phiên nào đang chạy thì lập tức kích hoạt phiên săn 45 phút mới!
+ * - Nút "🚀 Săn ngay" trên Telegram kích hoạt GitHub Actions ngay lập tức.
  */
+
+const GH_OWNER = "manhcuong2112003";
+const GH_REPO = "server-vincent-oci-oracle";
+const GH_WORKFLOW = "oci-a1.yml";
 
 const DEFAULT_SETTINGS = {
   target_mode: "both",
-  window_hours: "22-6",
+  window_hours: "0-24",
   retry_interval: 300,
   rate_limit_backoff: 300,
   notify_summary: false,
@@ -30,10 +35,25 @@ const WINDOW_LABELS = {
 const VALID_INTERVALS = new Set([120, 300, 600, 1800]);
 const VALID_BACKOFFS = new Set([180, 300, 600]);
 
+function nowVNDate() {
+  return new Date(Date.now() + 7 * 3600 * 1000);
+}
+
 function nowVNString() {
-  const vn = new Date(Date.now() + 7 * 3600 * 1000);
+  const vn = nowVNDate();
   const pad = (n) => String(n).padStart(2, "0");
   return `${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())} ${pad(vn.getUTCDate())}/${pad(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}`;
+}
+
+function isWithinWindow(windowHours) {
+  if (windowHours === "off") return false;
+  if (windowHours === "0-24") return true;
+  const parts = String(windowHours || "").split("-");
+  if (parts.length !== 2) return true;
+  const startH = Number(parts[0]);
+  const endH = Number(parts[1]);
+  const curH = nowVNDate().getUTCHours();
+  return startH < endH ? (curH >= startH && curH < endH) : (curH >= startH || curH < endH);
 }
 
 async function loadSettings(env) {
@@ -53,9 +73,77 @@ async function saveSettings(env, settings) {
   return true;
 }
 
+async function ghRequest(env, path, method = "GET", body = null) {
+  const headers = {
+    Authorization: `Bearer ${env.GH_PAT}`,
+    Accept: "application/vnd.github+json",
+    "User-Agent": "OracleA1CloudflareCron/1.0",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (body) headers["Content-Type"] = "application/json";
+  const resp = await fetch(`https://api.github.com${path}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return resp;
+}
+
+async function dispatchGitHubHunter(env, force = false) {
+  if (!env.GH_PAT) return { ok: false, reason: "Chưa cấu hình GH_PAT" };
+
+  const settings = await loadSettings(env);
+  if (!force) {
+    if (settings.window_hours === "off") {
+      return { ok: false, skipped: true, reason: "Đang tạm dừng trên menu Telegram" };
+    }
+    if (!isWithinWindow(settings.window_hours)) {
+      return { ok: false, skipped: true, reason: `Ngoài khung giờ ${settings.window_hours}` };
+    }
+  }
+
+  // Kiểm tra workflow còn active không (nếu đã săn trúng thì workflow đã tự disable)
+  const wfResp = await ghRequest(env, `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}`);
+  if (wfResp.ok) {
+    const wf = await wfResp.json();
+    if (wf.state !== "active") {
+      return { ok: false, skipped: true, reason: `Workflow đang ${wf.state} (có thể đã trúng VPS!)` };
+    }
+  }
+
+  // Kiểm tra xem có phiên nào đang chạy hoặc đang chờ không
+  const runsResp = await ghRequest(
+    env,
+    `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/runs?per_page=3`
+  );
+  if (runsResp.ok) {
+    const runsData = await runsResp.json();
+    const activeRun = (runsData.workflow_runs || []).find(
+      (r) => r.status === "in_progress" || r.status === "queued" || r.status === "waiting"
+    );
+    if (activeRun) {
+      return { ok: false, skipped: true, reason: `Phiên #${activeRun.run_number} đang chạy (${activeRun.status})` };
+    }
+  }
+
+  // Kích hoạt phiên săn 45 phút mới
+  const dispResp = await ghRequest(
+    env,
+    `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/dispatches`,
+    "POST",
+    { ref: "main", inputs: { mode: "tick", session_minutes: "45" } }
+  );
+
+  if (dispResp.status === 204 || dispResp.ok) {
+    return { ok: true, reason: "Đã kích hoạt phiên săn 45 phút mới trên GitHub Actions!" };
+  }
+  const errText = await dispResp.text().catch(() => "");
+  return { ok: false, reason: `GitHub API lỗi ${dispResp.status}: ${errText.slice(0, 120)}` };
+}
+
 function buildKeyboard(settings) {
   const target = settings.target_mode || "both";
-  const win = settings.window_hours || "22-6";
+  const win = settings.window_hours || "0-24";
   const interval = Number(settings.retry_interval || 300);
   const backoff = Number(settings.rate_limit_backoff || 300);
   const summary = Boolean(settings.notify_summary);
@@ -89,7 +177,8 @@ function buildKeyboard(settings) {
         { text: mark(backoff === 600, "🛡️ 429 nghỉ 10p"), callback_data: "set_backoff:600" },
       ],
       [
-        { text: `🔔 Báo cuối phiên: ${summary ? "BẬT" : "TẮT"}`, callback_data: "toggle_summary" },
+        { text: "🚀 Săn ngay", callback_data: "trigger_now" },
+        { text: `🔔 Báo phiên: ${summary ? "BẬT" : "TẮT"}`, callback_data: "toggle_summary" },
         { text: "🔄 Làm mới", callback_data: "refresh_menu" },
       ],
     ],
@@ -104,7 +193,7 @@ function formatMenuText(settings, note = "") {
   const summaryStr = settings.notify_summary ? "BẬT" : "TẮT";
 
   return (
-    `🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (REALTIME)</b>\n` +
+    `🎛️ <b>BẢNG ĐIỀU KHIỂN SĂN VPS ORACLE (24/7 TURBO)</b>\n` +
     (note ? `\n${note}\n` : "") +
     `\n• Mục tiêu săn: <b>${targetLabel}</b>\n` +
     `• Khung giờ săn: <b>${winLabel}</b>\n` +
@@ -112,7 +201,7 @@ function formatMenuText(settings, note = "") {
     `• Khi Oracle báo 429: <b>nghỉ ${backoffMin} phút</b> (${settings.rate_limit_backoff}s)\n` +
     `• Báo tóm tắt cuối phiên: <b>${summaryStr}</b>\n` +
     `• Cập nhật: ${nowVNString()} (GMT+7)\n\n` +
-    `<i>⚡ Đã kết nối Cloudflare Worker — bấm nút đổi ngay tức thì!</i>`
+    `<i>⚡ Cloudflare Cron nối đuôi liên tục (kiểm tra mỗi 15p — không còn bị GitHub delay!)</i>`
   );
 }
 
@@ -126,11 +215,20 @@ async function tgCall(env, method, payload) {
 }
 
 export default {
+  // Cron Trigger chạy mỗi 15 phút (chính xác từng giây) để giữ GitHub Actions săn nối đuôi liên tục
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      dispatchGitHubHunter(env, false).then((res) => {
+        console.log("Cron dispatch result:", JSON.stringify(res));
+      })
+    );
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("Oracle A1/AMD Telegram Controller Worker is running.", { status: 200 });
+      return new Response("Oracle A1/AMD Telegram + Cron Controller Worker is running.", { status: 200 });
     }
 
     if (request.method === "GET" && url.pathname === "/settings") {
@@ -140,6 +238,18 @@ export default {
       }
       const settings = await loadSettings(env);
       return new Response(JSON.stringify(settings), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/trigger-now") {
+      const tokenParam = url.searchParams.get("token") || "";
+      if (!env.TELEGRAM_BOT_TOKEN || tokenParam !== env.TELEGRAM_BOT_TOKEN) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const res = await dispatchGitHubHunter(env, true);
+      return new Response(JSON.stringify(res, null, 2), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
@@ -159,15 +269,15 @@ export default {
       if (env.TELEGRAM_CHAT_ID) {
         await tgCall(env, "sendMessage", {
           chat_id: env.TELEGRAM_CHAT_ID,
-          text: formatMenuText(settings, "🆕 <b>Đã thêm tùy chọn săn AMD 1 CPU / 1 GB RAM!</b>"),
+          text: formatMenuText(settings, "🚀 <b>Đã bật chế độ 24/7 TURBO (Cloudflare Cron nối đuôi GitHub Actions)!</b>"),
           parse_mode: "HTML",
           reply_markup: buildKeyboard(settings),
         });
       }
-      return new Response(JSON.stringify({ webhookUrl, telegram: hookRes, has_kv: Boolean(env.SETTINGS_KV) }, null, 2), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ webhookUrl, telegram: hookRes, has_kv: Boolean(env.SETTINGS_KV), has_gh_pat: Boolean(env.GH_PAT) }, null, 2),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
     }
 
     if (request.method === "POST" && url.pathname === "/webhook") {
@@ -186,7 +296,11 @@ export default {
         let toast = "Đã cập nhật!";
         let note = "";
 
-        if (data.startsWith("set_target:")) {
+        if (data === "trigger_now") {
+          const res = await dispatchGitHubHunter(env, true);
+          toast = res.ok ? "🚀 Đã bấm chạy!" : res.reason;
+          note = res.ok ? `🚀 <b>${res.reason}</b>` : `ℹ️ ${res.reason}`;
+        } else if (data.startsWith("set_target:")) {
           const val = data.split(":")[1];
           if (TARGET_LABELS[val]) {
             settings.target_mode = val;
@@ -216,15 +330,14 @@ export default {
           }
         } else if (data === "toggle_summary") {
           settings.notify_summary = !settings.notify_summary;
-          toast = `Báo cuối phiên: ${settings.notify_summary ? "BẬT" : "TẮT"}`;
+          toast = `Báo phiên: ${settings.notify_summary ? "BẬT" : "TẮT"}`;
           note = `✅ Báo cuối phiên ➜ <b>${settings.notify_summary ? "BẬT" : "TẮT"}</b>`;
         } else if (data === "refresh_menu") {
           toast = "Đã làm mới!";
         }
 
-        const saved = await saveSettings(env, settings);
-        if (!saved) {
-          note = "⚠️ <b>Chưa gắn KV Namespace (SETTINGS_KV) trên Cloudflare!</b>";
+        if (data !== "trigger_now" && data !== "refresh_menu") {
+          await saveSettings(env, settings);
         }
 
         await tgCall(env, "answerCallbackQuery", { callback_query_id: cb.id, text: toast });
