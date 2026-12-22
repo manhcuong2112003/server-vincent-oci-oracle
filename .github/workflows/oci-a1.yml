@@ -50,6 +50,7 @@ jobs:
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_REGION: ${{ secrets.OCI_REGION || vars.OCI_REGION || 'ap-singapore-1' }}
         run: |
           python - <<'PY'
           import os
@@ -68,6 +69,7 @@ jobs:
           key_file.write_text(key_content + '\n', encoding='utf-8')
           key_file.chmod(0o600)
 
+          region = os.environ.get('OCI_REGION', 'ap-singapore-1').strip() or 'ap-singapore-1'
           config = target / 'config'
           config.write_text(
               f"[DEFAULT]\n"
@@ -75,11 +77,11 @@ jobs:
               f"tenancy={os.environ['OCI_TENANCY_OCID'].strip()}\n"
               f"fingerprint={os.environ['OCI_FINGERPRINT'].strip()}\n"
               f"key_file={key_file}\n"
-              f"region=ap-singapore-1\n",
+              f"region={region}\n",
               encoding='utf-8'
           )
           config.chmod(0o600)
-          print("Cấu hình xác thực OCI thành công.")
+          print(f"Cấu hình xác thực OCI thành công (region={region}).")
           PY
 
       - name: Run hunting session
@@ -87,11 +89,14 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+          OCI_REGION: ${{ secrets.OCI_REGION || vars.OCI_REGION || 'ap-singapore-1' }}
           WORKER_SETTINGS_URL: ${{ secrets.WORKER_SETTINGS_URL || vars.WORKER_SETTINGS_URL || 'https://oracle-a1-tele-menu.manhcuong2112003.workers.dev' }}
           MODE: ${{ inputs.mode || 'tick' }}
           ENFORCE_WINDOW: ${{ github.event_name != 'workflow_dispatch' && '--enforce-window' || '' }}
         run: |
           python github_runner.py "$MODE" \
+            --region "$OCI_REGION" \
             --session-minutes "${{ inputs.session_minutes || 45 }}" \
             $ENFORCE_WINDOW
 

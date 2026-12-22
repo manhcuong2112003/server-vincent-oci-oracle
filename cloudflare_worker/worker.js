@@ -132,6 +132,8 @@ async function ghRequest(env, path, method = "GET", body = null) {
 
 async function dispatchGitHubHunter(env, force = false) {
   if (!env.GH_PAT) return { ok: false, reason: "Chưa cấu hình GH_PAT" };
+  const ghOwner = env.GH_OWNER || GH_OWNER;
+  const ghRepo = env.GH_REPO || GH_REPO;
 
   const settings = await loadSettings(env);
   if (!force) {
@@ -143,7 +145,7 @@ async function dispatchGitHubHunter(env, force = false) {
     }
   }
 
-  const wfResp = await ghRequest(env, `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}`);
+  const wfResp = await ghRequest(env, `/repos/${ghOwner}/${ghRepo}/actions/workflows/${GH_WORKFLOW}`);
   if (wfResp.ok) {
     const wf = await wfResp.json();
     if (wf.state !== "active") {
@@ -153,7 +155,7 @@ async function dispatchGitHubHunter(env, force = false) {
 
   const runsResp = await ghRequest(
     env,
-    `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/runs?per_page=3`
+    `/repos/${ghOwner}/${ghRepo}/actions/workflows/${GH_WORKFLOW}/runs?per_page=3`
   );
   if (runsResp.ok) {
     const runsData = await runsResp.json();
@@ -167,7 +169,7 @@ async function dispatchGitHubHunter(env, force = false) {
 
   const dispResp = await ghRequest(
     env,
-    `/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/dispatches`,
+    `/repos/${ghOwner}/${ghRepo}/actions/workflows/${GH_WORKFLOW}/dispatches`,
     "POST",
     { ref: "main", inputs: { mode: "tick", session_minutes: "45" } }
   );
