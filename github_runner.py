@@ -592,8 +592,16 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
     session_start = time.time()
     session_timeout = session_minutes * 60
     session_stats = {"attempts": 0, "capacity": 0, "timeouts": 0, "rate_limit": 0, "other": 0}
+    pending_kv = {"attempts": 0, "out_of_capacity": 0, "timeouts": 0, "rate_limits": 0, "other_errors": 0}
+    last_attempt_result = ""
     ad_fd_pairs = res["ad_fd_pairs"]
     consecutive_429 = 0
+
+    def flush_kv_stats():
+        if pending_kv["attempts"] > 0:
+            push_worker_stats(config_updated_at, pending_kv, last_attempt_result)
+            for k in pending_kv:
+                pending_kv[k] = 0
 
     try:
         while pending_targets:
@@ -654,7 +662,9 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                 consecutive_429 = 0
                 instance = resp.data
                 attempt_result = f"[{t_key.upper()}] TRÚNG VPS 🎯"
-                push_worker_stats(config_updated_at, attempt_delta, attempt_result)
+                pending_kv["attempts"] += 1
+                last_attempt_result = attempt_result
+                flush_kv_stats()
                 log(f"🎉 OCI chấp nhận LaunchInstance [{t_key.upper()}]! Instance ID: {instance.id}")
 
                 for _ in range(18):
@@ -697,7 +707,9 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                     hit_rate_limit = True
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [rate_limit 429 #{consecutive_429}] {se.message}")
                     if consecutive_429 >= 3:
-                        push_worker_stats(config_updated_at, attempt_delta, attempt_result)
+                        for k, v in attempt_delta.items():
+                            pending_kv[k] += v
+                        last_attempt_result = attempt_result
                         log("🛡️ Dính 429 3 lần liên tiếp — dừng sớm phiên này để hạ nhiệt hoàn toàn với Oracle.")
                         break
                 elif se.status in (408, 502, 503, 504):
@@ -717,7 +729,9 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                     if se.status in (400, 401, 403, 404) and any(
                         k in msg_lower for k in ("limit", "quota", "notauthorized", "authentication")
                     ):
-                        push_worker_stats(config_updated_at, attempt_delta, attempt_result)
+                        for k, v in attempt_delta.items():
+                            pending_kv[k] += v
+                        last_attempt_result = attempt_result
                         send_telegram(
                             f"⚠️ <b>Lỗi cấu hình/hạn mức OCI ({t_key.upper()}):</b>\n"
                             f"<code>{se.status} - {se.message}</code>"
@@ -750,7 +764,12 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                     attempt_result = f"[{t_key.upper()}] Lỗi ngoại lệ"
                     log(f"Kết quả #{journey['attempts']} [{t_key.upper()}]: [exception] {exc}")
 
-            push_worker_stats(config_updated_at, attempt_delta, attempt_result)
+            for k, v in attempt_delta.items():
+                pending_kv[k] += v
+            last_attempt_result = attempt_result
+            # Gộp 5 lần thử mới ghi Cloudflare KV 1 lần (giảm 80% lượt ghi KV Free Tier)
+            if pending_kv["attempts"] >= 5:
+                flush_kv_stats()
 
             wait_needed = (
                 compute_rate_limit_wait(rate_limit_backoff, consecutive_429)
@@ -770,7 +789,8 @@ def run_session(region: str, session_minutes: int, override_interval: int | None
                 output_github("terminal", "false")
                 return 0
     finally:
-        # Lưu thống kê 1 lần cuối phiên (giảm ~65% lệnh API gọi sang OCI Object Storage)
+        # Đẩy nốt số liệu thống kê còn lại lên Cloudflare KV và lưu 1 lần sang OCI Object Storage
+        flush_kv_stats()
         store.save_json(STATS_OBJECT, journey)
 
     log(
