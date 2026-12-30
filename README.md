@@ -6,6 +6,16 @@ Hệ thống tự động săn VPS miễn phí trọn đời (**Always Free**) t
 * **Cloudflare Worker + KV** (`cloudflare_worker/worker.js`): Menu Telegram phản hồi tức thì (< 0.5 giây), xem **`📊 Thống kê`** realtime và **Cron Trigger mỗi 15 phút** nối đuôi GitHub Actions liên tục 24/7 (không bị delay lịch của GitHub).
 * **Tự động bảo mật sau khi trúng (`cloud-init`):** Tắt mật khẩu SSH (chỉ vào bằng SSH key, cấm `root`), bật tường lửa **UFW** (chỉ mở cổng `22`), cài **Fail2ban** và **unattended-upgrades** tự vá bảo mật hàng ngày.
 
+## Kiến trúc & Thành phần hệ thống
+
+```mermaid
+flowchart LR
+    User["Người dùng (Telegram)"] --> CF["Cloudflare Worker + KV (Menu & Cron 15 phút)"]
+    CF --> GHA["GitHub Actions (github_runner.py)"]
+    GHA --> OCI["Oracle Cloud API (LaunchInstance)"]
+    OCI --> VPS["Ubuntu 24.04 VPS (cloud-init, SSH Key, UFW, Fail2ban)"]
+```
+
 ## Cấu hình VPS săn được (Always Free — 0 USD/tháng)
 
 Chọn trực tiếp trên Menu Telegram:
